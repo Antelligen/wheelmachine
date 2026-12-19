@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -89,6 +90,9 @@ func (a *app) secretsSet(ctx context.Context, args []string) error {
 	default:
 		fmt.Fprintf(a.stdout, "Set %s. The machines given it get it from their next command: %s\n", s.Name, strings.Join(s.Machines, ", "))
 	}
+	if !a.quiet && len(s.Deployments) > 0 {
+		fmt.Fprintf(a.stdout, "The deployments given it: %s\n", strings.Join(s.Deployments, ", "))
+	}
 	return nil
 }
 
@@ -103,8 +107,14 @@ func aiKeyWord(s *api.Secret) string {
 // readSecret asks for a secret's value at a terminal without showing it, or reads all of standard input: one newline
 // at its end, as echo and editors leave one, is left off.
 func (a *app) readSecret(name string) (string, error) {
+	return a.readHidden("Value of "+name, api.SecretValueMax+3)
+}
+
+// readHidden asks for something secret at a terminal - what, in words - without showing it, or reads standard input, at
+// most `most` bytes of it: one newline at its end is left off.
+func (a *app) readHidden(what string, most int64) (string, error) {
 	if f, ok := a.stdin.(*os.File); ok && term.IsTerminal(f) {
-		fmt.Fprintf(a.stderr, "Value of %s (not shown as you type): ", name)
+		fmt.Fprintf(a.stderr, "%s (not shown as you type): ", what)
 		b, err := term.ReadPassword(f)
 		fmt.Fprintln(a.stderr)
 		if err != nil {
@@ -112,7 +122,7 @@ func (a *app) readSecret(name string) (string, error) {
 		}
 		return string(b), nil
 	}
-	b, err := io.ReadAll(io.LimitReader(a.stdin, api.SecretValueMax+3))
+	b, err := io.ReadAll(io.LimitReader(a.stdin, most))
 	if err != nil {
 		return "", fmt.Errorf("standard input could not be read: %w", err)
 	}
@@ -121,8 +131,8 @@ func (a *app) readSecret(name string) (string, error) {
 }
 
 func (a *app) secretsList(ctx context.Context, args []string) error {
-	fs := a.flags("secrets ls", "wm secrets ls", "List the account's secrets by name, the machines that get each, and the "+
-		"hosts each one kept outside the machines is sent to: an AI key is marked so, and is on every machine unless it "+
+	fs := a.flags("secrets ls", "wm secrets ls", "List the account's secrets by name, the machines and the deployments that get "+
+		"each, and the hosts each one kept outside the machines is sent to: an AI key is marked so, and is on every machine unless it "+
 		"was set --only-given. A value is never shown.")
 	words, err := parse(fs, args)
 	if err != nil {
@@ -152,7 +162,9 @@ func (a *app) secretsList(ctx context.Context, args []string) error {
 		return nil
 	}
 	now := a.now()
-	t := a.table("NAME", "MACHINES", "SENT ONLY TO", "SET")
+	// (the deployments given each in a column of their own, where one is: a deployment is no machine)
+	deployments := slices.ContainsFunc(list, func(s api.Secret) bool { return len(s.Deployments) > 0 })
+	t := a.table(withColumn(deployments, 2, []string{"NAME", "MACHINES", "SENT ONLY TO", "SET"}, "DEPLOYMENTS")...)
 	for _, s := range list {
 		machines, sent := or(strings.Join(s.Machines, ","), "-"), "-"
 		if s.EveryMachine {
@@ -164,7 +176,7 @@ func (a *app) secretsList(ctx context.Context, args []string) error {
 				sent += " (AI key)"
 			}
 		}
-		t.row(s.Name, machines, sent, age(s.UpdatedAt, now)+" ago")
+		t.row(withColumn(deployments, 2, []string{s.Name, machines, sent, age(s.UpdatedAt, now) + " ago"}, strings.Join(s.Deployments, ","))...)
 	}
 	return t.flush()
 }

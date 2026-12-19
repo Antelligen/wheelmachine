@@ -12,10 +12,13 @@ var requestCommands = map[string]subcommand{
 	"ls":        (*app).requestsList,
 	"ask":       (*app).requestsAsk,
 	"take-back": (*app).requestsTakeBack,
+	"approve":   (*app).requestsApprove,
+	"decline":   (*app).requestsDecline,
 }
 
-// wm requests: the requests to fork a machine - a member's own fork, or one for someone - or to hand it off, as a list,
-// and asked or withdrawn by its words. Approve and decline are a person's, signed in to the dashboard.
+// wm requests: the requests to fork a machine - a member's own fork, or one for someone - or to hand it off, and agents' calls
+// on Deploy waiting for approval (--deploy), as a list, and asked or withdrawn by its words. Approve and decline are a person's,
+// signed in to the dashboard: wm asks, and the API answers a key with its refusal.
 func (a *app) requests(ctx context.Context, args []string) error {
 	if len(args) == 0 || len(args[0]) > 0 && args[0][0] == '-' && args[0] != "-h" && args[0] != "--help" && args[0] != "-help" {
 		return a.requestsList(ctx, args)
@@ -24,9 +27,11 @@ func (a *app) requests(ctx context.Context, args []string) error {
 }
 
 func (a *app) requestsList(ctx context.Context, args []string) error {
-	fs := a.flags("requests", "wm requests [--all]", "The requests you asked, of machines you hold, coming to you, and those you decide: "+
-		"those still open, or with --all every one, the newest first. Approve and decline them signed in to the dashboard.")
+	fs := a.flags("requests", "wm requests [--all] [--deploy]", "The requests you asked, of machines you hold, coming to you, and those you "+
+		"decide: those still open, or with --all every one, the newest first. With --deploy, agents' calls on Deploy that your rules made "+
+		"wait for approval (wm deployments rules). Approve and decline them signed in to the dashboard.")
 	all := fs.Bool("all", false, "every request, not only those still open")
+	deploy := fs.Bool("deploy", false, "agents' calls on Deploy waiting for approval, or decided")
 	words, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -38,11 +43,55 @@ func (a *app) requestsList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *deploy {
+		list, err := c.ListDeployRequests(ctx, !*all, api.ListParams{Limit: 200})
+		if err != nil {
+			return err
+		}
+		return a.printDeployRequests(list.Data)
+	}
 	list, err := c.ListRequests(ctx, !*all, api.ListParams{Limit: 200})
 	if err != nil {
 		return err
 	}
 	return a.printRequests(list.Data)
+}
+
+// Agents' calls on Deploy, as requests: the agent, what it asks, under which rule, and how it stands.
+func (a *app) printDeployRequests(list []api.Request) error {
+	switch {
+	case a.json:
+		return a.printJSON(list)
+	case a.quiet:
+		for _, q := range list {
+			fmt.Fprintln(a.stdout, q.ID)
+		}
+		return nil
+	}
+	now := a.now()
+	t := a.table("ID", "AGENT", "WHAT", "RULE", "STATE", "AGE")
+	for _, q := range list {
+		agent := "-"
+		if q.Agent != nil {
+			agent = q.Agent.Name
+		}
+		t.row(q.ID, agent, text(q.What), text(q.Rule), q.StateWords(), age(q.CreatedAt, now))
+	}
+	return t.flush()
+}
+
+// A call on Deploy that an agent's rules made wait for approval: its request's id, or with --json the request.
+func (a *app) printWaiting(q *api.Request) error {
+	switch {
+	case a.json:
+		return a.printJSON(q)
+	case a.quiet:
+		fmt.Fprintln(a.stdout, q.ID)
+		return nil
+	}
+	fmt.Fprintln(a.stdout, "Waiting for your approval:", q.ID)
+	a.say("Nothing is done yet: it is done once a person approves it, signed in to the dashboard, and it runs out in a day.")
+	return nil
 }
 
 func (a *app) printRequests(list []api.Request) error {
@@ -87,6 +136,18 @@ func (a *app) printRequest(q *api.Request) error {
 		fmt.Fprintln(a.stdout, q.ID)
 		return nil
 	}
+	if q.Kind == api.RequestDeploy {
+		if err := a.printDeployRequests([]api.Request{*q}); err != nil {
+			return err
+		}
+		if q.Failure != nil {
+			fmt.Fprintln(a.stdout, *q.Failure)
+		}
+		if q.Result != nil {
+			fmt.Fprintln(a.stdout, "made:", *q.Result)
+		}
+		return nil
+	}
 	if err := a.printRequests([]api.Request{*q}); err != nil {
 		return err
 	}
@@ -94,7 +155,7 @@ func (a *app) printRequest(q *api.Request) error {
 		// (a fork from one of the machine's backups: made from its files, at the size asked or the original's)
 		size := "the original's size"
 		if q.CPUs != nil {
-			size = fmt.Sprintf("%d CPU, %d GB", *q.CPUs, 2**q.CPUs)
+			size = fmt.Sprintf("CPU %dX · %d GB", *q.CPUs, 2**q.CPUs)
 		}
 		fmt.Fprintln(a.stdout, "from the backup "+*q.Backup+", at "+size)
 	}
@@ -175,6 +236,47 @@ func (a *app) requestsTakeBack(ctx context.Context, args []string) error {
 		return err
 	}
 	q, err := c.TakeBackRequest(ctx, words[0])
+	if err != nil {
+		return err
+	}
+	return a.printRequest(q)
+}
+
+func (a *app) requestsApprove(ctx context.Context, args []string) error {
+	return a.decide(ctx, args, true)
+}
+
+func (a *app) requestsDecline(ctx context.Context, args []string) error {
+	return a.decide(ctx, args, false)
+}
+
+// A request approved or declined. It is a person's, signed in to the dashboard: with a key the API refuses it, in its own words.
+func (a *app) decide(ctx context.Context, args []string, approve bool) error {
+	name, usage, about := "requests decline", "wm requests decline <request> [--why <words>]", "Decline a request: it ends, and "+
+		"nothing is done. A person declines it signed in to the dashboard; with a key the API says no."
+	if approve {
+		name, usage, about = "requests approve", "wm requests approve <request> [--why <words>]", "Approve a request. An agent's call on "+
+			"Deploy is made then, with every check made again. A person approves it signed in to the dashboard; with a key the API says no."
+	}
+	fs := a.flags(name, usage, about)
+	why := fs.String("why", "", "why, in your own words, at most 280 characters")
+	words, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := count(words, 1, 1, "which request"); err != nil {
+		return err
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var q *api.Request
+	if approve {
+		q, err = c.ApproveRequest(ctx, words[0], api.RequestDecision{Why: *why})
+	} else {
+		q, err = c.DeclineRequest(ctx, words[0], api.RequestDecision{Why: *why})
+	}
 	if err != nil {
 		return err
 	}
@@ -286,7 +388,7 @@ func (a *app) machinesGiveBack(ctx context.Context, args []string) error {
 
 func (a *app) projectsRules(ctx context.Context, args []string) error {
 	fs := a.flags("projects rules", "wm projects rules <project>", "A team's rules: hand-offs Free, Ask or Off; forks Ask - every "+
-		"member's fork waits for the OK of a full manager of the team, an owner or an admin - or Off; GPUs and open internet on or off; "+
+		"member's fork waits for the OK of a full manager of the team, an owner or an admin - or Off; open internet on or off; "+
 		"its budget for the month; the largest machine it holds; the longest its machines stay up idle; and whether their ports "+
 		"may be public (on), only shared by link (links_only) or neither (off). Set them signed in to the dashboard.")
 	words, err := parse(fs, args)
@@ -323,7 +425,7 @@ func (a *app) projectsRules(ctx context.Context, args []string) error {
 	}
 	largest, idle, ports := "none", "none", r.PublicPorts
 	if r.MaxMachineVCPUs != nil {
-		largest = fmt.Sprintf("%d CPUs", *r.MaxMachineVCPUs)
+		largest = fmt.Sprintf("CPU %dX", *r.MaxMachineVCPUs)
 	}
 	if r.IdleMaxSeconds != nil {
 		idle = (time.Duration(*r.IdleMaxSeconds) * time.Second).String()
@@ -333,11 +435,11 @@ func (a *app) projectsRules(ctx context.Context, args []string) error {
 	}
 	if r.Spent == nil {
 		// (a member of the team: its rules, and what its machines came to is its managers' to see)
-		t := a.table("HAND-OFFS", "FORKS", "GPUS", "OPEN INTERNET", "BUDGET", "LARGEST", "LONGEST IDLE", "PUBLIC PORTS", "TYPES ONLY")
-		t.row(r.HandOffs, r.Forks, onOff(r.GPUs), onOff(r.OpenInternet), budget, largest, idle, ports, onOff(r.TypesOnly))
+		t := a.table("HAND-OFFS", "FORKS", "OPEN INTERNET", "BUDGET", "LARGEST", "LONGEST IDLE", "PUBLIC PORTS", "TYPES ONLY")
+		t.row(r.HandOffs, r.Forks, onOff(r.OpenInternet), budget, largest, idle, ports, onOff(r.TypesOnly))
 		return t.flush()
 	}
-	t := a.table("HAND-OFFS", "FORKS", "GPUS", "OPEN INTERNET", "BUDGET", "SPENT", "LARGEST", "LONGEST IDLE", "PUBLIC PORTS", "TYPES ONLY")
-	t.row(r.HandOffs, r.Forks, onOff(r.GPUs), onOff(r.OpenInternet), budget, moneyIn(*r.Spent, r.Currency), largest, idle, ports, onOff(r.TypesOnly))
+	t := a.table("HAND-OFFS", "FORKS", "OPEN INTERNET", "BUDGET", "SPENT", "LARGEST", "LONGEST IDLE", "PUBLIC PORTS", "TYPES ONLY")
+	t.row(r.HandOffs, r.Forks, onOff(r.OpenInternet), budget, moneyIn(*r.Spent, r.Currency), largest, idle, ports, onOff(r.TypesOnly))
 	return t.flush()
 }

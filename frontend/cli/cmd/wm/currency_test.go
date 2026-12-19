@@ -11,8 +11,9 @@ import (
 )
 
 // An account counted in pounds or euros is said in them everywhere wm says money: the credit, its entries and the free
-// credit; a purchase, bought by its amount in that currency; the limits and a limit set; the usage; the GPUs' prices; and
-// a team's budget - never a dollar sign for one of them. wm credit currency says the currency and changes it until your first purchase, or until we change it for you.
+// credit; a purchase, bought by its amount in that currency; the limits and a limit set; the usage; and a team's budget -
+// never a dollar sign for one of them. wm credit currency says the currency and changes it until your first purchase, or
+// until we change it for you.
 func TestAnAccountInPoundsIsSaidInPounds(t *testing.T) {
 	h := newHarness(t)
 	at := time.Date(2026, 11, 2, 9, 30, 0, 0, time.UTC)
@@ -89,7 +90,7 @@ func TestAnAccountInPoundsIsSaidInPounds(t *testing.T) {
 	}
 }
 
-// The limits, the usage, the GPUs and a team's budget in the account's currency; a limit set by its amount in it.
+// The limits, the usage and a team's budget in the account's currency; a limit set by its amount in it.
 func TestLimitsUsageAndPricesInTheAccountsCurrency(t *testing.T) {
 	h := newHarness(t)
 	cap, capUSD, spent, spentUSD, pct := 160.0, 200.0, 110.08, 137.6, 68
@@ -114,11 +115,6 @@ func TestLimitsUsageAndPricesInTheAccountsCurrency(t *testing.T) {
 		Machines: []api.UsageLine{{Machine: "m_00000000000000000000000007", Project: "prj_1", RunningSeconds: 3725, Amount: 1.134, USD: 1.26}}}
 	if r := h.wm("", "usage").must(t, 0); !strings.Contains(r.stdout, "€1.13") || !strings.Contains(r.stdout, "€0.0329") || strings.Contains(r.stdout, "$") {
 		t.Fatalf("usage:\n%s", r.stdout)
-	}
-	h.api.GPUs = api.GpuList{Object: "list", Currency: api.CurrencyEUR, ForSale: true, Data: []api.GpuOffer{{ID: "h100-80", Model: "H100 80GB",
-		Count: 1, MemoryGB: 80, Currency: api.CurrencyEUR, PricePerHour: 2.241, PricePerHourUSD: 2.49, Available: true}}}
-	if r := h.wm("", "gpus").must(t, 0); !strings.Contains(r.stdout, "€2.24/h") {
-		t.Fatalf("gpus:\n%s", r.stdout)
 	}
 }
 

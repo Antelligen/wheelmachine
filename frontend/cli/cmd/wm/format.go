@@ -45,10 +45,11 @@ func (d *detail) line(name, value string) { fmt.Fprintf(d.tw, "%s:\t%s\n", name,
 
 func (d *detail) flush() error { return d.tw.Flush() }
 
-// cell is a value as one cell: nothing that breaks a line or a column, and "-" for nothing.
+// cell is a value as one cell: nothing that breaks a line or a column, nothing that turns or hides what follows it - the
+// marks that set text right to left, and the other invisible ones but the two that join letters - and "-" for nothing.
 func cell(s string) string {
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) && !unicode.Is(unicode.Join_Control, r) {
 			return ' '
 		}
 		return r
@@ -61,17 +62,23 @@ func cell(s string) string {
 
 func num(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
 
-// sizeOf is a machine's size in brief: 2 CPU, 4 GB, and its GPU.
+// standardSaid is a Standard machine's kind before its size, "Standard · "; nothing for Ultra, said by its CPU and memory
+// alone, as every machine was before Standard opened.
+func standardSaid(m api.Machine) string {
+	if m.Kind != nil && *m.Kind == api.SizeStandard {
+		return "Standard · "
+	}
+	return ""
+}
+
+// sizeOf is a machine's size in brief: CPU 2X · 4 GB - Standard · CPU 8X · 2 GB for a Standard one.
 func sizeOf(m api.Machine) string {
 	var parts []string
 	switch {
 	case m.Size != nil:
-		parts = append(parts, num(m.Size.CPUs)+" CPU", num(math.Round(m.Size.MemoryGB*10)/10)+" GB")
+		parts = append(parts, standardSaid(m)+"CPU "+num(m.Size.CPUs)+"X · "+num(math.Round(m.Size.MemoryGB*10)/10)+" GB")
 	case m.CPUs != nil && m.MemoryGB != nil:
-		parts = append(parts, strconv.Itoa(*m.CPUs)+" CPU", num(*m.MemoryGB)+" GB")
-	}
-	if m.GPU != nil {
-		parts = append(parts, gpuOf(m.GPU))
+		parts = append(parts, standardSaid(m)+"CPU "+strconv.Itoa(*m.CPUs)+"X · "+num(*m.MemoryGB)+" GB")
 	}
 	return strings.Join(parts, ", ")
 }
@@ -97,14 +104,6 @@ func networkLine(n api.Network) string {
 	default:
 		return "open"
 	}
-}
-
-func gpuOf(g *api.GpuRef) string {
-	name := or(g.Model, g.ID)
-	if g.Count > 1 {
-		name = strconv.Itoa(g.Count) + " x " + name
-	}
-	return name
 }
 
 func place(l *api.Location) string {

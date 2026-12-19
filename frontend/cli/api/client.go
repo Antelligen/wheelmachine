@@ -34,7 +34,7 @@ import (
 // Version is wm's, wm-mcp's and this module's version, sent in the User-Agent and shown by `wm --version`: the one
 // place it is kept. A release build stamps the same into the programs (-ldflags -X, release.py), from a tag that must
 // say it too.
-var Version = "0.1.5"
+var Version = "0.1.6"
 
 const (
 	// DefaultBaseURL is where the API is reached when WHEELMACHINE_BASE_URL says nothing else.
@@ -80,6 +80,7 @@ type Client struct {
 	key       secret
 	http      *http.Client
 	userAgent string
+	agent     string // the program its calls are an agent's from (WithAgentMark), sent in HeaderAgent; "" for a person's
 	retry     RetryPolicy
 	onRetry   func(RetryEvent)
 	now       func() time.Time
@@ -161,6 +162,26 @@ func WithUserAgent(product string) Option {
 		if product = strings.TrimSpace(product); product != "" {
 			c.userAgent = product + " " + defaultUserAgent()
 		}
+		return nil
+	}
+}
+
+// HeaderAgent marks a call as an agent's, naming the program it comes through, such as "wm-mcp": the API holds such a call to
+// its person's rules for agents on Deploy, as it holds one made through the hosted MCP server. A mark only adds rules to a call,
+// never takes any away: with it, a key can do nothing it could not without it.
+const HeaderAgent = "X-Agent"
+
+// WithAgentMark marks every call as an agent's, coming through the program named (HeaderAgent): wm-mcp's are. wm and the
+// libraries never mark theirs: their calls are their person's own.
+func WithAgentMark(program string) Option {
+	return func(c *Client) error {
+		program = strings.TrimSpace(program)
+		for _, r := range program {
+			if r <= ' ' || r > '~' {
+				return errors.New("WithAgentMark: a program's name is printable characters, with no spaces")
+			}
+		}
+		c.agent = program
 		return nil
 	}
 }
@@ -266,6 +287,7 @@ func loopback(host string) bool {
 func defaultHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConnsPerHost = 16
+	t.TLSClientConfig = postQuantumTLS("")
 	return &http.Client{
 		Transport: t,
 		// the API never sends anyone elsewhere: a redirect is an answer to show, not one to follow with the key
@@ -301,6 +323,7 @@ func newIdempotencyKey() string { return "wm_" + rand.Text() }
 // A call to the API, as do makes it.
 type call struct {
 	method, path string
+	escaped      string // a last part of the path, sent after it as it is given: escaped already, a name whose / is written %2F
 	query        url.Values
 	in           any       // a JSON body
 	stream       io.Reader // or a file's bytes, `size` of them
@@ -446,7 +469,7 @@ func (c *Client) once(ctx context.Context, cl *call, payload []byte) (res *http.
 		// the transport closes a body it is given; the caller's file stays open for another try
 		body = io.NopCloser(cl.stream)
 	}
-	req, err := http.NewRequestWithContext(actx, cl.method, c.urlFor(cl.path, cl.query), body)
+	req, err := http.NewRequestWithContext(actx, cl.method, c.urlFor(cl.path, cl.escaped, cl.query), body)
 	if err != nil {
 		cancel()
 		return nil, false, err
@@ -462,6 +485,9 @@ func (c *Client) once(ctx context.Context, cl *call, payload []byte) (res *http.
 		req.Header.Set("Authorization", "Bearer "+string(c.key))
 	}
 	req.Header.Set("User-Agent", c.userAgent)
+	if c.agent != "" {
+		req.Header.Set(HeaderAgent, c.agent)
+	}
 	req.Header.Set("Accept", or(cl.accept, "application/json"))
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -496,10 +522,20 @@ func (b *cancelOnClose) Close() error {
 	return err
 }
 
-func (c *Client) urlFor(path string, q url.Values) string {
+func (c *Client) urlFor(path, escaped string, q url.Values) string {
 	u := *c.base
 	u.Path = strings.TrimRight(c.base.Path, "/") + path
 	u.RawPath = ""
+	if name, err := url.PathUnescape(escaped); escaped != "" && err == nil {
+		// (one part, however many a / its name holds: sent as it is given, and read so by the API)
+		u.RawPath = strings.TrimRight(c.base.EscapedPath(), "/") + (&url.URL{Path: path}).EscapedPath() + "/" + escaped
+		u.Path += "/" + name
+	} else if strings.Contains(path, "%") {
+		// a route whose parts are escaped (Raw's) is sent as it is written, so that a table's name with a slash in it stays one part
+		if p, err := url.PathUnescape(path); err == nil {
+			u.Path, u.RawPath = strings.TrimRight(c.base.Path, "/")+p, strings.TrimRight(c.base.EscapedPath(), "/")+path
+		}
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -511,6 +547,15 @@ func (c *Client) decode(ctx context.Context, cl call, out any) error {
 		return err
 	}
 	defer res.Body.Close()
+	// (the answer kept as it was sent, where the caller passes it on: answer.go)
+	if keep := keptAnswer(ctx); keep != nil {
+		return readAnswerKept(res, out, keep)
+	}
+	return readAnswer(res, out)
+}
+
+// readAnswer reads an answer's JSON into out (nil: the answer is not needed).
+func readAnswer(res *http.Response, out any) error {
 	if out == nil || res.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 		return nil

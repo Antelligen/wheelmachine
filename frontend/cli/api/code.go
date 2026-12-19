@@ -6,14 +6,15 @@ import (
 	"net/url"
 )
 
-// Code access: the GitHub and GitLab an account connects, and the repositories its teams' machines may read and
-// write, with no token ever in a machine.
+// Code access: the GitHub, GitLab and Bitbucket an account connects, and the repositories its teams' machines may read
+// and write, with no token ever in a machine.
 
-// CodeConnection is a code host connected to the account: a GitHub App installation, or a GitLab group.
+// CodeConnection is a code host connected to the account: a GitHub App installation, a GitLab group, or a person on
+// Bitbucket.
 type CodeConnection struct {
 	Object    string `json:"object"`
 	ID        string `json:"id"`
-	Provider  string `json:"provider"` // github or gitlab
+	Provider  string `json:"provider"` // github, gitlab or bitbucket
 	Host      string `json:"host"`
 	Name      string `json:"name"`
 	Suspended bool   `json:"suspended"`
@@ -44,6 +45,7 @@ type CodeRepo struct {
 type Code struct {
 	Object      string           `json:"object"`
 	GitHub      bool             `json:"github"`
+	Bitbucket   bool             `json:"bitbucket"` // whether Bitbucket can be connected yet: until then, it opens later
 	Connections []CodeConnection `json:"connections"`
 	Grants      []CodeGrant      `json:"grants"`
 }

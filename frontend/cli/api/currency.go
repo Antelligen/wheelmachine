@@ -86,16 +86,6 @@ func (l *UsageLimits) fromBefore() {
 	}
 }
 
-func (g *GpuList) fromBefore() {
-	if g.Currency != "" {
-		return
-	}
-	g.Currency = CurrencyUSD
-	for i := range g.Data {
-		g.Data[i].Currency, g.Data[i].PricePerHour = CurrencyUSD, g.Data[i].PricePerHourUSD
-	}
-}
-
 func (r *TeamRules) fromBefore() {
 	if r.Currency == "" {
 		r.Currency, r.MonthBudget, r.Spent = CurrencyUSD, r.MonthBudgetUSD, r.SpentUSD

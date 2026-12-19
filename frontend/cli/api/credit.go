@@ -11,17 +11,18 @@ import (
 
 // The account's credit: prepaid usage credit for Wheelmachine alone, counted in the account's currency (Currency: US
 // dollars, pounds sterling or euros). A person's own account starts with 5 of its currency in free credit, and a new
-// organisation with none; machines' running time is taken from it once a minute, on one entry a machine a day; at zero
-// or below the account cannot spend. Credit is bought in 10, 25, 50 or 100 of the account's currency, paid in
-// Paddle's checkout (BuyCredit). The currency can be changed until your first purchase, or until we change it for you (SetCurrency). In an
-// organisation the credit is the organisation's, read by its owners, admins and
+// organisation with none; the running time of machines and deployments is taken from it once a minute, on one entry
+// each a day; at zero or below the account cannot spend. Credit is bought in 10, 25, 50 or 100 of the account's
+// currency - or, where Buying.Other says so, any whole amount from 10 to 25,000 in one payment - paid in Paddle's
+// checkout (BuyCredit). The currency can be changed until your first purchase, or until we change it for you
+// (SetCurrency). In an organisation the credit is the organisation's, read by its owners, admins and
 // billing and bought by its owners and billing; anyone else is refused (CodeForbidden), and so is a key limited to some
 // projects.
 
 // The kinds of the credit's entries.
 const (
 	EntryWelcome     = "welcome"      // the free credit a person's own account starts with: 5 of its currency
-	EntryMachineTime = "machine_time" // a machine's running time of a day (UTC), which grows until the day ends
+	EntryMachineTime = "machine_time" // running time of a day (UTC): a machine's or a deployment's, which grows until the day ends
 	EntryFolders     = "folders"      // what the account's folders kept a day, which grows as the day's most does
 	EntryPurchase    = "purchase"     // credit bought, paid through Paddle (and a disputed payment that came back)
 	EntryRefund      = "refund"       // credit refunded through Paddle, or disputed with a bank
@@ -55,6 +56,10 @@ type Credit struct {
 	FreeCredit *FreeCredit   `json:"free_credit"`
 	Data       []CreditEntry `json:"data"`
 	Next       *string       `json:"next"`
+	// Plan is the account's plan in short, once plans are open (PlansOpen); nil until then, and for an account with
+	// none. With a plan the credit is drawn only once nothing is left of the plan's included usage, and Empty alone
+	// stops nothing.
+	Plan *PlanBrief `json:"plan,omitempty"`
 }
 
 // FreeCredit is the free credit your own account is still to get: once a GitHub account at least GitHubMinDays old is
@@ -70,7 +75,8 @@ type FreeCredit struct {
 
 // Buying says whether credit can be bought here, in which amounts (of the account's currency, one a time), and what
 // Paddle's checkout is opened with in a browser: Paddle's environment and its client-side token, made to be given to
-// browsers.
+// browsers. Other, where it is set, is any whole amount from its Min to its Max, in one payment; nil where only the
+// four amounts are bought.
 type Buying struct {
 	Open    bool    `json:"open"`
 	Amounts []int64 `json:"amounts"`
@@ -80,6 +86,26 @@ type Buying struct {
 		Environment string `json:"environment"`
 		ClientToken string `json:"client_token"`
 	} `json:"paddle"`
+	Other *CreditOther `json:"other"`
+}
+
+// CreditOther is the other amount: any whole amount of the account's currency from Min to Max, bought in one payment on
+// one price at Paddle, so many of it. Max is the account's own most now: a new account pays up to 1,000 in all, the four
+// amounts too, until one of its purchases has been paid for 14 days and not refunded or charged back, so Max is what is
+// left of it, and Other is nil once less than 10 is left; then up to 25,000 a payment. Raise says how Max rises, nil once it has.
+type CreditOther struct {
+	PriceID string       `json:"price_id"`
+	Min     int64        `json:"min"`
+	Max     int64        `json:"max"`
+	Raise   *CreditRaise `json:"raise"`
+}
+
+// CreditRaise is how the other amount's Max rises: to Max, at At - AfterDays after the account's oldest purchase that is
+// paid and not refunded or charged back, nil while there is none.
+type CreditRaise struct {
+	Max       int64      `json:"max"`
+	At        *time.Time `json:"at"`
+	AfterDays int        `json:"after_days"`
 }
 
 // CreditPurchase is a checkout started to buy credit: nothing is charged until it is paid in Paddle's checkout -
@@ -100,9 +126,13 @@ type CreditPurchase struct {
 		Currency    string `json:"currency"`
 		// Paddle's id for the purchase's transaction, or nil while it has none: a purchase can have one before it is paid
 		TransactionID *string `json:"transaction_id"`
-		// the purchase's price at Paddle, the four amounts' (for the checkout to move between), and what its payment names
+		// the purchase's price at Paddle and how many of it (1 of one of the four amounts' prices; the amount itself of
+		// the other amount's), the four amounts' prices and the other amount where it is offered (for the checkout to
+		// move between), and what its payment names
 		PriceID    string            `json:"price_id"`
+		Quantity   int64             `json:"quantity"`
 		Prices     []CreditPrice     `json:"prices"`
+		Other      *CreditOther      `json:"other"`
 		CustomData map[string]string `json:"custom_data"`
 		URL        string            `json:"url"`
 	} `json:"checkout"`
@@ -117,9 +147,9 @@ type CreditPrice struct {
 	PriceID   string  `json:"price_id"`
 }
 
-// BuyCredit starts a checkout for `amount` of the account's currency in credit - 10, 25, 50 or 100 (CodeNotOpen where
-// buying credit is not set up). Sent again after a failure, it carries the same Idempotency-Key, so one press is one
-// purchase.
+// BuyCredit starts a checkout for `amount` of the account's currency in credit - 10, 25, 50 or 100, or, where
+// Buying.Other says so, any whole amount from its Min to its Max (CodeNotOpen where buying credit is not set up). Sent
+// again after a failure, it carries the same Idempotency-Key, so one press is one purchase.
 func (c *Client) BuyCredit(ctx context.Context, amount int) (*CreditPurchase, error) {
 	var out CreditPurchase
 	cl := call{method: http.MethodPost, path: "/v1/credit/purchases", in: map[string]int{"amount": amount}, create: true, timeout: callTimeout}
@@ -149,12 +179,14 @@ type CreditEntry struct {
 	Kind   string  `json:"kind"`
 	Amount float64 `json:"amount"` // in the account's currency, to the millionth
 	// Deprecated: Amount in US dollars at Wheelmachine's rate.
-	AmountUSD   float64   `json:"amount_usd"`
-	Reason      string    `json:"reason"`
-	Machine     *string   `json:"machine"`      // the machine whose running time it is; nil for any other entry
-	MachineName *string   `json:"machine_name"` // its name, a deleted machine's too
-	At          time.Time `json:"at"`
-	UpdatedAt   time.Time `json:"updated_at"` // a day's running time grows until the day ends; no other entry changes
+	AmountUSD      float64   `json:"amount_usd"`
+	Reason         string    `json:"reason"`
+	Machine        *string   `json:"machine"`         // the machine whose running time it is; nil for any other entry
+	MachineName    *string   `json:"machine_name"`    // its name, a deleted machine's too
+	Deployment     *string   `json:"deployment"`      // the deployment whose running time it is; nil for any other entry
+	DeploymentName *string   `json:"deployment_name"` // its name, a deleted deployment's too
+	At             time.Time `json:"at"`
+	UpdatedAt      time.Time `json:"updated_at"` // a day's running time grows until the day ends; no other entry changes
 }
 
 // Credit is the account's credit with one page of its entries, the newest first.

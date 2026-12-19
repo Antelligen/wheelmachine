@@ -13,7 +13,7 @@ import (
 // and a command to run instead of a login shell. Every field may be left at its zero value.
 type TerminalOptions struct {
 	Cols, Rows int
-	User       string // "", "user" or "root"
+	User       string // "user" or "root"; "": as the machine runs its commands (as root on one made with root, else as its user)
 	Term       string
 	Cwd        string
 	Command    []string // nil: a login shell
@@ -72,13 +72,53 @@ func (c *Client) OpenTerminal(ctx context.Context, machine string, opts Terminal
 	if err != nil {
 		return nil, err
 	}
+	return c.openTerminal(ctx, "/v1/machines/"+id+"/terminal", q)
+}
+
+// ServiceTerminalOptions is what a deployment's terminal opens with: which of its instances (its first when 0 or 1), its window, the
+// kind of terminal (TERM), and a command to run instead of its shell. It always opens as its app runs: as its app's user, in its
+// app's folder, with its variables and secrets.
+type ServiceTerminalOptions struct {
+	Instance   int
+	Cols, Rows int
+	Term       string
+	Command    []string // nil: its shell
+}
+
+// OpenServiceTerminal opens an interactive terminal inside one of a deployment's running instances (the API's GET
+// /v1/deploy/projects/{deploy_project_id}/services/{deployment_id}/terminal, a WebSocket). One asleep is woken for it; a scheduled
+// job has one only while one of its runs goes. ctx bounds only the opening, as OpenTerminal's.
+func (c *Client) OpenServiceTerminal(ctx context.Context, project, deployment string, opts ServiceTerminalOptions) (*Terminal, error) {
+	p, err := segment("deploy project", project)
+	if err != nil {
+		return nil, err
+	}
+	id, err := segment("deployment", deployment)
+	if err != nil {
+		return nil, err
+	}
+	q, err := TerminalOptions{Cols: opts.Cols, Rows: opts.Rows, Term: opts.Term, Command: opts.Command}.query()
+	if err != nil {
+		return nil, err
+	}
+	if opts.Instance > 1 { // the first is the API's own default, so it is not named
+		q.Set("instance", strconv.Itoa(opts.Instance))
+	}
+	return c.openTerminal(ctx, "/v1/deploy/projects/"+p+"/services/"+id+"/terminal", q)
+}
+
+// A terminal's WebSocket opened at the API's path, with its query.
+func (c *Client) openTerminal(ctx context.Context, path string, q url.Values) (*Terminal, error) {
 	u := *c.base
 	u.Scheme = map[string]string{"https": "wss", "http": "ws"}[c.base.Scheme]
-	u.Path = strings.TrimRight(c.base.Path, "/") + "/v1/machines/" + id + "/terminal"
+	u.Path = strings.TrimRight(c.base.Path, "/") + path
 	u.RawQuery = q.Encode()
 	header := http.Header{
 		"Authorization": {"Bearer " + string(c.key)},
 		"User-Agent":    {c.userAgent},
+	}
+	if c.agent != "" {
+		header.Set(HeaderAgent, c.agent)
 	}
 	ws, res, err := wsDial(ctx, u.String(), header)
 	if err != nil {

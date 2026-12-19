@@ -58,11 +58,19 @@ func (a *app) run(ctx context.Context, args []string) int {
 	var ee *exitError
 	var ue *usageError
 	var ae *api.Error
+	var held *api.WaitingForApproval
 	switch {
 	case err == nil:
 		return 0
 	case errors.As(err, &ee):
 		return ee.code
+	case errors.As(err, &held):
+		// (an agent's call its person's rules make ask first: nothing is done, and nothing went wrong)
+		if err := a.printWaiting(held.Request); err != nil {
+			fmt.Fprintf(a.stderr, "wm: %s\n", err)
+			return 1
+		}
+		return 0
 	case errors.Is(err, errHelp):
 		a.printHelp()
 		return 0
@@ -140,6 +148,8 @@ flags:
 		return a.usageCmd(ctx, rest)
 	case "credit":
 		return a.creditCmd(ctx, rest)
+	case "plan":
+		return a.planCmd(ctx, rest)
 	case "limits":
 		return a.limitsCmd(ctx, rest)
 	case "code":
@@ -150,12 +160,20 @@ flags:
 		return a.orgs(ctx, rest)
 	case "audit":
 		return a.audit(ctx, rest)
+	case "notices":
+		return a.notices(ctx, rest)
 	case "machines":
 		return a.group(ctx, "machines", machinesHelp, machineCommands, rest)
+	case "sandbox":
+		return a.group(ctx, "sandbox", sandboxHelp, sandboxCommands, rest)
+	case "run":
+		return a.runCmd(ctx, rest)
 	case "projects":
 		return a.group(ctx, "projects", projectsHelp, projectCommands, rest)
 	case "requests":
 		return a.requests(ctx, rest)
+	case "databases":
+		return a.group(ctx, "databases", databasesHelp, databaseCommands, rest)
 	case "keys":
 		return a.group(ctx, "keys", keysHelp, keyCommands, rest)
 	case "secrets":
@@ -163,7 +181,11 @@ flags:
 	case "deploy":
 		return a.deployCmd(ctx, rest)
 	case "deployments":
-		return a.group(ctx, "deployments", deploymentsHelp, deploymentCommands, rest)
+		return a.group(ctx, "deployments", deploymentsHelpNow(), deploymentCommandsNow(), rest)
+	case "ci":
+		return a.ciCmd(ctx, rest)
+	case "cd":
+		return a.cdCmd(ctx, rest)
 	case "ports":
 		return a.group(ctx, "ports", portsHelp, portCommands, rest)
 	case "apps":
@@ -180,14 +202,16 @@ flags:
 		return a.sshConfig(ctx, rest)
 	case "cp":
 		return a.cp(ctx, rest)
+	case "job":
+		return a.group(ctx, "job", jobHelp, jobCommands, rest)
 	case "top":
 		return a.top(ctx, rest)
 	case "metrics":
 		return a.metrics(ctx, rest)
-	case "gpus":
-		return a.gpus(ctx, rest)
 	case "regions":
 		return a.regions(ctx, rest)
+	case "sizes":
+		return a.sizes(ctx, rest)
 	}
 	return usagef("no command %q: see wm -h", name)
 }
@@ -200,6 +224,8 @@ func (a *app) help(args []string) error {
 	switch args[0] {
 	case "machines":
 		fmt.Fprint(a.stdout, machinesHelp)
+	case "sandbox":
+		fmt.Fprint(a.stdout, sandboxHelp)
 	case "projects":
 		fmt.Fprint(a.stdout, projectsHelp)
 	case "keys":
@@ -210,6 +236,8 @@ func (a *app) help(args []string) error {
 		fmt.Fprint(a.stdout, portsHelp)
 	case "apps":
 		fmt.Fprint(a.stdout, appsHelp)
+	case "job":
+		fmt.Fprint(a.stdout, jobHelp)
 	case "models":
 		fmt.Fprint(a.stdout, modelsHelp)
 	case "limits":
@@ -218,6 +246,10 @@ func (a *app) help(args []string) error {
 		fmt.Fprint(a.stdout, codeHelp)
 	case "folders":
 		fmt.Fprint(a.stdout, foldersHelp)
+	case "ci":
+		fmt.Fprint(a.stdout, ciHelp)
+	case "cd":
+		fmt.Fprint(a.stdout, cdHelp)
 	default:
 		return a.dispatch(context.Background(), []string{args[0], "-h"})
 	}
@@ -266,13 +298,16 @@ func (a *app) printHelp() {
 	fmt.Fprintln(a.stdout, "\nFlags:")
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	a.fs.VisitAll(func(f *flag.Flag) {
-		if f.Name == "q" {
+		if f.Name == "q" || f.Name == "o" && a.fs.Lookup("output") != nil {
 			return
 		}
 		kind, usage := flag.UnquoteUsage(f)
 		name := "--" + f.Name
-		if f.Name == "quiet" {
+		switch {
+		case f.Name == "quiet":
 			name = "-q, --quiet"
+		case f.Name == "output" && a.fs.Lookup("o") != nil:
+			name = "-o, --output"
 		}
 		if kind != "" {
 			name += " " + kind
@@ -308,14 +343,19 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 // parseHead is for commands whose last words are a command to run: flags, the machine, then the command - after
 // `--` when flags come between the two.
 func parseHead(fs *flag.FlagSet, args []string) (machine string, words []string, err error) {
+	return parseHeadOf(fs, args, "machine")
+}
+
+// ...the first word a `what` of its own: a machine, or a deployment.
+func parseHeadOf(fs *flag.FlagSet, args []string, what string) (head string, words []string, err error) {
 	if err := fs.Parse(args); err != nil {
 		return "", nil, flagError(err)
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		return "", nil, usagef("say which machine")
+		return "", nil, usagef("say which %s", what)
 	}
-	machine, rest = rest[0], rest[1:]
+	head, rest = rest[0], rest[1:]
 	switch {
 	case len(rest) > 0 && rest[0] == "--":
 		rest = rest[1:]
@@ -332,7 +372,7 @@ func parseHead(fs *flag.FlagSet, args []string) (machine string, words []string,
 		}
 		rest = rest[i+1:]
 	}
-	return machine, rest, nil
+	return head, rest, nil
 }
 
 func flagError(err error) error {

@@ -62,6 +62,19 @@ func (a *app) keysList(ctx context.Context, args []string) error {
 	return t.flush()
 }
 
+// What --scope deployments gives: Deploy's three scopes, which reach no machine.
+var deploymentScopes = []string{api.ScopeDeploymentsRead, api.ScopeDeploymentsWrite, api.ScopeDeploymentsExec}
+
+// databases is Wheelbase's: see databases and read them, and make, change, pause and delete them (never a machine)
+var databaseScopes = []string{api.ScopeDatabasesRead, api.ScopeDatabasesWrite}
+
+// What --scope agents gives: the one key for agents, holding every product's agent rights, as an agent that signs in is given
+// them: sandboxes of the machines and applying them, the machines' lifecycle, the checks and what is live where, Deploy's
+// three, and Wheelbase's two - seeing databases, and making and changing them - which an account without Wheelbase leaves out
+// of the key. Never a scope that reaches inside a machine.
+var agentScopes = []string{api.ScopeSandboxes, api.ScopeSandboxesApply, api.ScopeMachinesLifecycle, api.ScopeCI, api.ScopeCDRead,
+	api.ScopeDeploymentsRead, api.ScopeDeploymentsWrite, api.ScopeDeploymentsExec, api.ScopeDatabasesRead, api.ScopeDatabasesWrite}
+
 // scope is a scope as typed: machines:read for cloud:machines:read, all for cloud:*.
 func scope(s string) string {
 	switch s = strings.TrimSpace(s); s {
@@ -97,8 +110,11 @@ func (a *app) keysCreate(ctx context.Context, args []string) error {
 		"and projects the key in use holds. Its secret is shown this once: store it then. A key with full access (all), "+
 		"or that makes keys (keys:write) or gives secrets (secrets:write), needs a code we e-mail you: asked for here at a "+
 		"terminal, or given with --code."+
-		"\n\nScopes: machines:read, "+
-		"machines:write, machines:exec, gpus, projects:write, keys:write, secrets:write, folders:read, folders:write, or all.")
+		"\n\nScopes: agents, machines:read, "+
+		"machines:write, machines:exec, deployments, projects:write, keys:write, secrets:write, folders:read, folders:write, or all. "+
+		"agents is the key for an agent: it works in sandboxes of your machines, runs your checks, and deploys and runs your apps, "+
+		"and never reaches inside a machine. deployments is deployments:read, deployments:write and deployments:exec: a key that "+
+		"deploys and runs your apps and reaches no machine.")
 	var scopes, projects listFlag
 	fs.Var(&scopes, "scope", "what it may do, a `scope`; repeat, or join with commas")
 	fs.Var(&projects, "project", "a `project` it is limited to; repeat for more (every project when left out)")
@@ -114,14 +130,25 @@ func (a *app) keysCreate(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(scopes) == 0 {
-		return usagef("say what the key may do: --scope machines:read (or machines:write, machines:exec, gpus, projects:write, keys:write, secrets:write, folders:read, folders:write, all)")
+		return usagef("say what the key may do: --scope agents (or machines:read, machines:write, machines:exec, deployments, projects:write, keys:write, secrets:write, folders:read, folders:write, all)")
 	}
 	k := api.KeyCreate{Name: words[0]}
 	for _, s := range scopes {
-		if s = scope(s); !slices.Contains(api.Scopes, s) {
-			return usagef("no scope %q: the scopes are machines:read, machines:write, machines:exec, gpus, projects:write, keys:write, secrets:write, folders:read, folders:write and all", s)
+		given := []string{scope(s)}
+		if t := strings.TrimSpace(s); t == "agents" {
+			given = agentScopes
+		} else if t == "deployments" {
+			given = deploymentScopes
+		} else if t == "databases" {
+			given = databaseScopes
+		} else if !slices.Contains(api.Scopes, given[0]) {
+			return usagef("no scope %q: the scopes are agents, machines:read, machines:write, machines:exec, deployments (or deployments:read, deployments:write, deployments:exec), databases (or databases:read, databases:write, databases:query), projects:write, keys:write, secrets:write, folders:read, folders:write and all", given[0])
 		}
-		k.Scopes = append(k.Scopes, s)
+		for _, g := range given {
+			if !slices.Contains(k.Scopes, g) {
+				k.Scopes = append(k.Scopes, g)
+			}
+		}
 	}
 	if *expires != "" {
 		// a while from now as the program's own clock tells it - the one it shows ages by

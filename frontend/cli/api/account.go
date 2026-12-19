@@ -35,7 +35,7 @@ type UsageParams struct {
 	Project string
 }
 
-// Usage is each machine's running time and cost in a month.
+// Usage is each machine's and each deployment's running time and cost in a month.
 func (c *Client) Usage(ctx context.Context, p UsageParams) (*Usage, error) {
 	q := url.Values{}
 	if p.Month != "" {
@@ -81,10 +81,11 @@ func (c *Client) Regions(ctx context.Context) ([]Region, error) {
 	return out.Data, nil
 }
 
-// GPUs is the GPUs on offer now, where they are and what an hour costs.
-func (c *Client) GPUs(ctx context.Context) (*GpuList, error) {
-	var out GpuList
-	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/gpus", timeout: callTimeout}, &out); err != nil {
+// Sizes is the sizes a machine comes in and what an hour and a month of each come to, in the account's
+// currency, and what an hour and a month of a deployment of each kind and size come to.
+func (c *Client) Sizes(ctx context.Context) (*SizeList, error) {
+	var out SizeList
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/sizes", timeout: callTimeout}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

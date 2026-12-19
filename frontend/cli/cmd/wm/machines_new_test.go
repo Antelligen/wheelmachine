@@ -83,7 +83,7 @@ func TestMachinesTypesAndCreateFromAType(t *testing.T) {
 	h := newHarness(t)
 	_, kind := h.typedTeam()
 	r := h.wm("", "machines", "types").must(t, 0)
-	for _, want := range []string{"builder", "4 CPUs", "closed", "after 10m0s", "after 24h0m0s", "editor,codex"} {
+	for _, want := range []string{"builder", "CPU 4X", "closed", "after 10m0s", "after 24h0m0s", "editor,codex"} {
 		if !strings.Contains(r.stdout, want) {
 			t.Fatalf("no %q in:\n%s", want, r.stdout)
 		}

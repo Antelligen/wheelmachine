@@ -39,20 +39,49 @@ type Refusal struct {
 
 // Request is a request as the fake received it.
 type Request struct {
-	Method string
-	Path   string
-	Query  url.Values
-	Header http.Header
-	Body   []byte
+	Method  string
+	Path    string
+	Escaped string // the path as it was sent, its parts escaped: a part that holds a slash is still one part
+	Query   url.Values
+	Header  http.Header
+	Body    []byte
 }
 
 // Server is the fake API. Its fields may be set before the first request.
 type Server struct {
 	URL string // where it listens, for WHEELMACHINE_BASE_URL
 	Key string // the one API key that works
+	// JobReads is how many reads of a job it runs for before it ends, and JobExit its exit code then
+	JobReads int
+	JobExit  int
 
 	// Deploy is how Deploy answers (deployments.go).
 	Deploy deployFake
+	// deployments' own domains, by deployment, and whether a check finds their records (domains.go)
+	domains      map[string][]api.Domain
+	domainsFound bool
+	// CI's repositories and runs (ci.go)
+	ci ciFake
+	// RunnerToken is the one runner's token a runner's computer's link takes, and RunnerLinks how each link opened goes, in turn
+	// (ci_runners.go)
+	RunnerToken string
+	RunnerLinks []RunnerLink
+	runners     runnerFake
+	// CD's environments, releases and previews (cd.go)
+	cd cdFake
+	// settings files: repositories' files, what live versions read, and the checks asked (deploy_config.go)
+	config configFake
+	// deployments' TCP ports, by deployment, and whether they are open yet (tcp_ports.go)
+	tcpPorts map[string][]api.TCPPort
+	tcpOpen  bool
+	// deploy projects' protection, and their alerts, by project (deploy_settings.go)
+	protection map[string]api.DeployProtection
+	alerts     map[string]api.DeployAlerts
+	// the chats each project's alerts go to, by project; when each chat was last tested, by its id; and why a test does not go,
+	// "" while it goes (deploy_chats.go)
+	chats      map[string][]api.DeployChat
+	chatTested map[string]time.Time
+	chatsWhy   string
 
 	// Exec answers a command; when nil, a command writes its words (or its shell line) and a newline to stdout.
 	Exec func(machine string, req api.ExecRequest) api.ExecResult
@@ -67,9 +96,18 @@ type Server struct {
 	// Credit is the account's credit as GET /v1/credit answers it, its entries the newest first and given a page at
 	// a time (its Data, Next and Object are the stand-in's own).
 	Credit api.Credit
+	// Plan is the account's plan as GET /v1/billing/plan answers it; nil, as the stand-in starts: plans are not open,
+	// and both of their routes answer 501 not_open (plan.go)
+	Plan *api.Plan
+	// Invoices are the account's bills as GET /v1/billing/invoices answers them, the newest first: not open while Plan is
+	// nil, as the plan's own routes are
+	Invoices []api.PlanInvoice
 	// Limits is what GET /v1/usage/limits answers; PUT /v1/usage/limits/account sets its account's own limit
 	Limits api.UsageLimits
-	GPUs   api.GpuList
+	// Sizes is what GET /v1/sizes answers: the price list of 2026-11-20, a machine's sizes and a deployment's
+	Sizes api.SizeList
+	// AgentRules is what GET /v1/rules answers: what each product lets agents do, a product the key does not reach named alone
+	AgentRules api.Rules
 	// Code is what GET /v1/code answers; Repos what a connection reaches; PUT /v1/projects/{id}/code gives a team one
 	Code  api.Code
 	Repos []api.CodeRepo
@@ -112,6 +150,8 @@ type Server struct {
 	PortsNotOpen bool
 	// NoApps answers every machine's apps as a machine with no apps does: 409 no_apps.
 	NoApps bool
+	// newApps is the AI apps and Ollama turned on for the account's new machines (apps_account.go of the API).
+	newApps map[string]bool
 
 	// Models is what GET /v1/models answers - the models of the account's AI keys, and their providers - narrowed to an
 	// agent's providers when one is asked for; Agents is the agents of the machines, each with the providers it can use. A
@@ -133,6 +173,13 @@ type Server struct {
 	// Audit is the account's events, the newest first, as GET /v1/audit pages them and GET /v1/audit/export gives
 	// them whole.
 	Audit []api.AuditEvent
+	// Notices is the key's person's notices, the newest first, as GET /v1/notices pages them - the unread alone with
+	// unread=true - and POST /v1/notices/{id}/read marks one read, keeping the time it was first.
+	Notices []api.Notice
+	// Databases is the account's databases, the newest first, as GET /v1/databases pages them; SignInEmails is the sign-in
+	// e-mails each sent, the newest first, by its id, as GET /v1/databases/{database_id}/signin/emails pages them (databases.go).
+	Databases    []api.Database
+	SignInEmails map[string][]api.DatabaseSignInEmail
 	// A fork for someone, a hand-off and an ask made with a key wait for the OK of the person who made the key first, as the API's do: the
 	// dashboard's, signed in, which Approve stands in for. GivesWait makes a hand-off wait for a manager after it, as a
 	// team whose rules ask does; else it is carried out then, as an owner's give is. In an organisation a member's
@@ -157,18 +204,32 @@ type Server struct {
 	files    map[string][]byte
 	ports    map[string][]api.Port // by machine, lowest first
 	apps     map[string][]api.App  // by machine, as the machine says them: made the first time they are asked for
-	appPorts map[string]string     // the ports an app opened as it was turned on, by "machine port": the app
-	projects []api.Project
-	keys     []api.Key
-	secrets  map[string]*keptSecret // by name
-	requests []Request
-	kept     map[string]keptAnswer // by Idempotency-Key
-	logins   map[string]*login     // by device code
+	// the leave to add and remove a machine's AI apps, and what agents added and removed there, by machine (machine_apps.go)
+	permissions map[string][]api.MachinePermission
+	appChanges  map[string][]api.AppChange
+	appPorts    map[string]string // the ports an app opened as it was turned on, by "machine port": the app
+	projects    []api.Project
+	keys        []api.Key
+	secrets     map[string]*keptSecret // by name
+	requests    []Request
+	kept        map[string]keptAnswer // by Idempotency-Key
+	logins      map[string]*login     // by device code
+
+	// the links made and not yet used, by their secrets (transfers.go)
+	transfers map[string]keptTransfer
+	// the jobs begun, by id, and their ids the newest first (transfers.go)
+	jobs     map[string]*keptJob
+	jobOrder []string
 
 	terminalQuery   map[string][]string
 	terminalResizes []string
 	sshSignedFor    string
 	chosen          map[string]string // the model chosen, by agent ("*": every agent)
+
+	sandboxes map[string]*keptSandbox // by the sandbox's own machine's id (sandboxes.go)
+	databases databaseFake            // a team's databases, shut until a test opens them (databases.go)
+	codeRuns  map[string]*api.CodeRun // Code Mode's runs by id, and the order they began in (codemode.go)
+	codeOrder []string
 }
 
 // keptSecret is a secret as the fake holds it: its value is never in an answer, as the API's is not.
@@ -270,15 +331,29 @@ func New(t testing.TB) *Server {
 		ports:    map[string][]api.Port{},
 		apps:     map[string][]api.App{},
 		appPorts: map[string]string{},
-		kept:     map[string]keptAnswer{},
-		logins:   map[string]*login{},
-		chosen:   map[string]string{},
-		Models:   defaultModels(),
-		Agents:   defaultAgents(),
-		Regions:  []api.Region{{ID: "helsinki", City: "Helsinki", Country: "FI"}, {ID: "mumbai", City: "Mumbai", Country: "IN"}},
-		GPUs: api.GpuList{Object: "list", ForSale: true, Data: []api.GpuOffer{{ID: "h100-80", Model: "H100 80GB", Count: 1,
-			MemoryGB: 80, CPUs: 16, RAMGB: 128, Location: &api.Location{City: "Helsinki", Country: "FI"}, PricePerHourUSD: 2.49,
-			Available: true}}},
+		// (the leave to add and remove a machine's AI apps, and what agents did with it: machine_apps.go)
+		permissions: map[string][]api.MachinePermission{},
+		appChanges:  map[string][]api.AppChange{},
+		kept:        map[string]keptAnswer{},
+		logins:      map[string]*login{},
+		chosen:      map[string]string{},
+		Models:      defaultModels(),
+		Agents:      defaultAgents(),
+		Regions:     []api.Region{{ID: "helsinki", City: "Helsinki", Country: "FI"}, {ID: "mumbai", City: "Mumbai", Country: "IN"}},
+		Sizes:       defaultSizes(),
+		// (a few rules of the API's own tables, and a product not reached)
+		AgentRules: api.Rules{Object: "rules", Products: []api.ProductRules{
+			{Product: "deploy", Reached: false},
+			{Product: "machines", Reached: true, Scopes: []string{"cloud:machines:read", "cloud:machines:write", "cloud:machines:exec"},
+				Rules: []api.Rule{
+					{ID: "machines.create", Does: "Make a machine, of a size or of a team's machine type.", Scope: "cloud:machines:write",
+						Also: []string{"cloud:secrets:write"}, Agents: api.AgentsAlone, Spends: true},
+					{ID: "machines.stop", Does: "Stop a machine: an agent only its own sandbox.", Scope: "cloud:machines:write", Agents: api.AgentsAlone,
+						DecidedPerCall: true, Undo: &api.RuleUndo{By: "machines.start", Lasts: "while the machine is kept"}},
+				}},
+			{Product: "codemode", Reached: true, Rules: []api.Rule{
+				{ID: "codemode.search", Does: "Find the typed calls a program is written with, by their words.", Agents: api.AgentsAlone}}},
+		}},
 	}
 	s.projects = []api.Project{{ID: s.newID("prj_"), Object: "project", Name: "Default", CreatedAt: base}}
 	rate := 600
@@ -291,10 +366,14 @@ func New(t testing.TB) *Server {
 		"GET /v1/credit":                        s.credit,
 		"POST /v1/credit/purchases":             s.buyCredit,
 		"PUT /v1/credit/currency":               s.setCurrency,
+		"GET /v1/billing/plan":                  s.plan,
+		"PUT /v1/billing/plan/limit":            s.setPlanLimit,
+		"GET /v1/billing/invoices":              s.planInvoices,
 		"GET /v1/usage/limits":                  s.limits,
 		"PUT /v1/usage/limits/account":          s.setAccountLimit,
 		"GET /v1/regions":                       s.regions,
-		"GET /v1/gpus":                          s.gpus,
+		"GET /v1/sizes":                         s.sizes,
+		"GET /v1/rules":                         s.agentRules,
 		"GET /v1/projects":                      s.listProjects,
 		"POST /v1/projects":                     s.createProject,
 		"GET /v1/projects/{id}":                 s.getProject,
@@ -313,6 +392,7 @@ func New(t testing.TB) *Server {
 		"POST /v1/machines/{id}/pause":          s.move("pause"),
 		"POST /v1/machines/{id}/stop":           s.move("stop"),
 		"POST /v1/machines/{id}/archive":        s.move("archive"),
+		"POST /v1/machines/{id}/restore":        s.move("archive"), // (a machine an agent deleted comes back archived)
 		"POST /v1/machines/{id}/fork":           s.forkMachine,
 		"POST /v1/machines/{id}/copy":           s.forkMachine, // a fork's route before it was one, kept
 		"POST /v1/machines/{id}/fork-for":       s.give(api.RequestFork),
@@ -322,6 +402,9 @@ func New(t testing.TB) *Server {
 		"GET /v1/requests":                      s.listRequests,
 		"POST /v1/requests":                     s.askRequest,
 		"DELETE /v1/requests/{id}":              s.takeBack,
+		"GET /v1/requests/{id}":                 s.getRequest,
+		"POST /v1/requests/{id}/approve":        s.decideRequest,
+		"POST /v1/requests/{id}/decline":        s.decideRequest,
 		"GET /v1/projects/{id}/rules":           s.teamRules,
 		"GET /v1/projects/{id}/types":           s.listTypes,
 		"POST /v1/machines/batch":               s.createMachines,
@@ -337,6 +420,9 @@ func New(t testing.TB) *Server {
 		"GET /v1/machines/{id}/terminal":        s.terminal,
 		"GET /v1/machines/{id}/files":           s.readFile,
 		"PUT /v1/machines/{id}/files":           s.writeFile,
+		"POST /v1/machines/{id}/transfers":      s.makeTransfer,
+		"GET /v1/transfers/{secret}":            s.useTransfer,
+		"PUT /v1/transfers/{secret}":            s.useTransfer,
 		"GET /v1/secrets":                       s.listSecrets,
 		"GET /v1/secrets/presets":               s.listPresets,
 		"PUT /v1/secrets/{name}":                s.setSecret,
@@ -361,11 +447,19 @@ func New(t testing.TB) *Server {
 		"DELETE /v1/machines/{id}/ports/{port}":    s.closePort,
 		"POST /v1/machines/{id}/ports/{port}/link": s.linkPort,
 
-		"GET /v1/machines/{id}/apps":             s.listApps,
-		"POST /v1/machines/{id}/apps/{app}/on":   s.turnApp("on"),
-		"POST /v1/machines/{id}/apps/{app}/off":  s.turnApp("off"),
-		"POST /v1/machines/{id}/apps/{app}/link": s.turnApp("link"),
-		"POST /v1/machines/{id}/apps/{app}/show": s.turnApp("show"),
+		"GET /v1/apps":                                     s.listAccountApps,
+		"POST /v1/apps/{app}/on":                           s.setAccountApp(true),
+		"POST /v1/apps/{app}/off":                          s.setAccountApp(false),
+		"GET /v1/machines/{id}/apps":                       s.listApps,
+		"POST /v1/machines/{id}/apps/{app}/on":             s.turnApp("on"),
+		"POST /v1/machines/{id}/apps/{app}/off":            s.turnApp("off"),
+		"POST /v1/machines/{id}/apps/{app}/link":           s.turnApp("link"),
+		"POST /v1/machines/{id}/apps/{app}/show":           s.turnApp("show"),
+		"GET /v1/machines/{id}/permissions":                s.listMachinePermissions,
+		"PUT /v1/machines/{id}/permissions/{holder}":       s.giveMachinePermission,
+		"DELETE /v1/machines/{id}/permissions/{holder}":    s.takeMachinePermission,
+		"GET /v1/machines/{id}/app-changes":                s.listAppChanges,
+		"POST /v1/machines/{id}/app-changes/{change}/undo": s.undoAppChange,
 
 		"POST /v1/login/devices":       s.startLogin,
 		"POST /v1/login/devices/token": s.loginToken,
@@ -389,10 +483,31 @@ func New(t testing.TB) *Server {
 		"GET /v1/orgs":         s.listOrgs,
 		"GET /v1/audit":        s.listAudit,
 		"GET /v1/audit/export": s.exportAudit,
+
+		"GET /v1/notices":            s.listNotices,
+		"POST /v1/notices/{id}/read": s.readNotice,
+	} {
+		mux.HandleFunc(pattern, fn)
+	}
+	// a machine's jobs (transfers.go)
+	for pattern, fn := range map[string]http.HandlerFunc{
+		"POST /v1/machines/{id}/jobs":            s.startJob,
+		"GET /v1/machines/{id}/jobs":             s.listJobs,
+		"GET /v1/machines/{id}/jobs/{job}":       s.getJob,
+		"POST /v1/machines/{id}/jobs/{job}/stop": s.stopJob,
 	} {
 		mux.HandleFunc(pattern, fn)
 	}
 	s.deployRoutes(mux)
+	s.configRoutes(mux)
+	s.domainRoutes(mux)
+	s.tcpRoutes(mux)
+	s.ciRoutes(mux)
+	s.cdRoutes(mux)
+	s.deploySettingsRoutes(mux)
+	s.sandboxRoutes(mux)
+	s.codeModeRoutes(mux)
+	s.databaseRoutes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such route"})
 	})
@@ -507,12 +622,13 @@ func (s *Server) front(next http.Handler) http.Handler {
 		s.mu.Lock()
 		s.calls++
 		id := "req_" + strconv.Itoa(s.calls)
-		s.requests = append(s.requests, Request{Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Header: r.Header.Clone(), Body: body})
+		s.requests = append(s.requests, Request{Method: r.Method, Path: r.URL.Path, Escaped: r.URL.EscapedPath(), Query: r.URL.Query(), Header: r.Header.Clone(), Body: body})
 		hook := s.Refuse
 		s.mu.Unlock()
 		w.Header().Set("X-Request-Id", id)
-		// a program signing in has no key yet
-		open := r.Method == http.MethodPost && (r.URL.Path == "/v1/login/devices" || r.URL.Path == "/v1/login/devices/token")
+		// a program signing in has no key yet, a link needs none, and a runner's computer's link has its runner's token
+		open := r.Method == http.MethodPost && (r.URL.Path == "/v1/login/devices" || r.URL.Path == "/v1/login/devices/token") ||
+			strings.HasPrefix(r.URL.Path, "/v1/transfers/") || r.URL.Path == "/v1/ci/runners/link"
 		if !open && r.Header.Get("Authorization") != "Bearer "+s.Key {
 			refuse(w, r, Refusal{Status: 401, Code: "unauthorized", Detail: "this key is not known"})
 			return
@@ -530,7 +646,7 @@ func (s *Server) front(next http.Handler) http.Handler {
 
 var titles = map[string]string{"invalid_request": "The request is not right", "unauthorized": "No key, or a key that does not work",
 	"forbidden": "This key may not do that", "not_found": "Not found", "conflict": "Not possible in the state it is in",
-	"project_not_empty": "The project still holds machines", "rate_limited": "Too many calls just now",
+	"project_not_empty": "The project still holds machines or deployments", "rate_limited": "Too many calls just now",
 	"limit_reached": "A limit is reached", "unavailable": "Not available just now", "timeout": "Not in time", "internal": "Something went wrong on our side",
 	"confirm_required": "A confirm code is needed", "confirm_wrong": "The confirm code is not right",
 	"not_open": "Not available", "login_denied": "The sign-in was refused", "login_expired": "The sign-in's code is no longer good"}
@@ -732,7 +848,7 @@ func page(w http.ResponseWriter, r *http.Request) (int, bool) {
 // of their own; in an organisation, the person who made the key, with their role, teams and limits there.
 func (s *Server) me(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
-	k, org := s.keys[0], s.Org
+	k, org, plan := s.keys[0], s.Org, s.Plan
 	s.mu.Unlock()
 	standing := map[string]any{"can_spend": true, "balance_usd": 10.5, "credit_usd": s.Credit.BalanceUSD}
 	if cur := s.Credit.Currency; cur != "" {
@@ -746,6 +862,10 @@ func (s *Server) me(w http.ResponseWriter, _ *http.Request) {
 		out["account"] = map[string]string{"id": org.ID, "kind": "org", "name": org.Name}
 		out["person"], out["role"], out["teams"], out["limits"] = org.Person, org.Role, org.Teams, org.Limits
 		out["levels"] = org.Levels
+	}
+	if plan != nil {
+		// once plans are open, the account's plan in short: null for an account with none
+		out["plan"] = planBrief(plan)
 	}
 	reply(w, 200, out)
 }
@@ -783,12 +903,16 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	if u.Machines == nil {
 		u.Machines = []api.UsageLine{}
 	}
+	if u.Deployments == nil {
+		u.Deployments = []api.DeploymentUsageLine{}
+	}
 	reply(w, 200, u)
 }
 
 // buyCredit starts a checkout to buy credit, as the API does: one of the amounts the credit says, in the account's
-// currency - `amount`, or `amount_usd` in an account counted in dollars - while buying is open (Credit.Buy); refused as
-// not open otherwise.
+// currency - `amount`, or `amount_usd` in an account counted in dollars - or, where the credit offers the other amount
+// (Credit.Buy.Other), any whole amount within it, on its price so many times; while buying is open (Credit.Buy);
+// refused as not open otherwise.
 func (s *Server) buyCredit(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Amount    *int64 `json:"amount"`
@@ -818,8 +942,13 @@ func (s *Server) buyCredit(w http.ResponseWriter, r *http.Request) {
 		}
 		asked = body.AmountUSD
 	}
-	if asked == nil || !slices.Contains(amounts, *asked) {
-		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "amount is 10, 25, 50 or 100"})
+	other := add.Other
+	if asked == nil || !slices.Contains(amounts, *asked) && (other == nil || *asked < other.Min || *asked > other.Max) {
+		detail := "amount is 10, 25, 50 or 100"
+		if other != nil {
+			detail = fmt.Sprintf("amount is a whole number from %d to %d", other.Min, other.Max)
+		}
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: detail})
 		return
 	}
 	var t api.CreditPurchase
@@ -827,13 +956,18 @@ func (s *Server) buyCredit(w http.ResponseWriter, r *http.Request) {
 		time.Now().UTC()
 	t.AmountUSD = t.Amount
 	t.Checkout.Provider, t.Checkout.Environment, t.Checkout.ClientToken, t.Checkout.Currency = "paddle", add.Paddle.Environment, add.Paddle.ClientToken, cur
-	// as the API: no payment until Paddle's checkout makes one, and the price of each amount for it to move between
+	// as the API: no payment until Paddle's checkout makes one, and the price of each amount for it to move between -
+	// one of the four's once, or the other amount's so many times
+	t.Checkout.Quantity, t.Checkout.Other = 1, other
 	for _, n := range amounts {
 		price := fmt.Sprintf("pri_01jb2xq4c6d8e1f3g5h7j9k%03d", n)
 		t.Checkout.Prices = append(t.Checkout.Prices, api.CreditPrice{Amount: float64(n), AmountUSD: float64(n), PriceID: price})
 		if n == *asked {
 			t.Checkout.PriceID = price
 		}
+	}
+	if t.Checkout.PriceID == "" {
+		t.Checkout.PriceID, t.Checkout.Quantity = other.PriceID, *asked
 	}
 	t.Checkout.CustomData = map[string]string{"wheelmachine_account": account, "wheelmachine_purchase": t.ID}
 	t.Checkout.URL = "https://app.wheelmachine.ai/billing?purchase=" + t.ID
@@ -978,7 +1112,9 @@ func (s *Server) regions(w http.ResponseWriter, _ *http.Request) {
 	reply(w, 200, map[string]any{"object": "list", "data": s.Regions})
 }
 
-func (s *Server) gpus(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.GPUs) }
+func (s *Server) sizes(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.Sizes) }
+
+func (s *Server) agentRules(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.AgentRules) }
 
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	limit, ok := page(w, r)
@@ -1164,7 +1300,7 @@ func (s *Server) sendConfirmCode(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in, false) {
 		return
 	}
-	if in.Step != "full_access_key" && in.Step != "key_making_key" && in.Step != "secrets_key" {
+	if in.Step != "full_access_key" && in.Step != "key_making_key" && in.Step != "secrets_key" && in.Step != "autoscale_on" {
 		refuse(w, r, Refusal{Status: 403, Code: "forbidden", Detail: "this is done signed in to the dashboard, never with a key"})
 		return
 	}
@@ -1253,17 +1389,18 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		Name       string            `json:"name"`
 		Project    string            `json:"project"`
 		Region     string            `json:"region"`
-		GPU        string            `json:"gpu"`
 		Labels     map[string]string `json:"labels"`
 		WaitS      *float64          `json:"wait_s"`
 		SleepIdle  *bool             `json:"sleep_when_idle"`
 		IdleAfterS *int              `json:"idle_after_s"`
 		CPUs       *int              `json:"cpus"`
+		Size       *string           `json:"size"`
 		Secrets    []string          `json:"secrets"`
 		Network    *api.Network      `json:"network"`
 		PutAwayS   *int              `json:"put_away_after_s"`
 		Type       string            `json:"type"`
 		Desktop    bool              `json:"desktop"`
+		Root       bool              `json:"root"`
 	}
 	if !decode(w, r, &in, true) || !waitOK(w, r, in.WaitS) {
 		return
@@ -1273,7 +1410,7 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		defer s.mu.Unlock()
 		s.DesktopAsked = in.Desktop
 		if in.Type != "" {
-			if in.CPUs != nil || in.GPU != "" || in.Network != nil || in.SleepIdle != nil || in.IdleAfterS != nil || in.PutAwayS != nil || in.Desktop {
+			if in.CPUs != nil || in.Size != nil || in.Network != nil || in.SleepIdle != nil || in.IdleAfterS != nil || in.PutAwayS != nil || in.Desktop {
 				return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "a machine made from a type is made as the type says"}
 			}
 			project := s.projects[0].ID
@@ -1285,6 +1422,7 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 				return 0, nil, rf
 			}
 			m := s.ofType(k, or(in.Name, k.Name), in.Labels, s.heldBy())
+			m.Root = in.Root // (no type says it: asked beside one, as the API takes it)
 			w.Header().Set("Location", "/v1/machines/"+m.ID)
 			return 201, s.copyOf(m), nil
 		}
@@ -1308,26 +1446,35 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		if in.IdleAfterS != nil && (*in.IdleAfterS < 1800 || *in.IdleAfterS > 86400 || in.SleepIdle != nil && !*in.SleepIdle) {
 			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "idle_after_s is 1800 to 86400, for a machine that sleeps when idle: a machine sleeps no sooner than 30 minutes idle"}
 		}
-		if in.CPUs != nil && *in.CPUs == 16 && in.GPU == "" {
-			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "16 CPUs are not offered yet: choose 2, 4 or 8"}
+		if in.CPUs != nil && *in.CPUs == 16 {
+			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "CPU 16X is not offered yet: choose CPU 1X, 2X, 4X or 8X"}
 		}
-		if in.CPUs != nil && (!slices.Contains([]int{2, 4, 8}, *in.CPUs) || in.GPU != "") {
-			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "cpus is 2, 4 or 8, for a machine without a GPU"}
+		if in.CPUs != nil && !slices.Contains([]int{1, 2, 4, 8}, *in.CPUs) {
+			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "cpus is 1, 2, 4 or 8"}
+		}
+		// (a size by its ID, as the API takes it: each of Machines' list, its CPUs and memory said as the API says them)
+		var sized *fakeSize
+		if in.Size != nil {
+			got, ok := fakeSizes[*in.Size]
+			if !ok || in.CPUs != nil && *in.CPUs != got.cpus {
+				return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "size is one of the sizes machines come in, alone"}
+			}
+			sized = &got
 		}
 		if rf := checkPolicy(in.Network); rf != nil {
 			return 0, nil, rf
 		}
 		m := s.newMachine(in.Name, project, in.Labels)
 		m.Secrets = secrets
+		m.Root = in.Root
 		if in.Network != nil {
 			m.Network = normPolicy(*in.Network)
 		}
-		if in.GPU != "" {
-			m.GPU = &api.GpuRef{ID: in.GPU}
-			m.CPUs, m.MemoryGB = nil, nil
-		}
 		if in.CPUs != nil {
 			resize(m, *in.CPUs)
+		}
+		if sized != nil {
+			sized.on(m, *in.Size)
 		}
 		switch {
 		case in.SleepIdle != nil && !*in.SleepIdle:
@@ -1353,10 +1500,29 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// resize gives a machine without a GPU its CPUs, with 2 GB of memory each.
+// resize gives a machine its CPUs, with 2 GB of memory each.
 func resize(m *api.Machine, cpus int) {
 	memory := float64(2 * cpus)
 	m.CPUs, m.MemoryGB = &cpus, &memory
+	m.Size = &api.Size{CPUs: float64(cpus), MemoryGB: memory, DiskGB: 32}
+}
+
+// A size of Machines' list, as the API makes a machine at it: its kind, its CPU as a multiple and its memory.
+type fakeSize struct {
+	kind     string
+	cpus     int
+	memoryGB float64
+}
+
+var fakeSizes = map[string]fakeSize{
+	"ultra-1x-2gb": {"ultra", 1, 2}, "ultra-2x-4gb": {"ultra", 2, 4}, "ultra-4x-8gb": {"ultra", 4, 8}, "ultra-8x-16gb": {"ultra", 8, 16},
+	"standard-8x-2gb": {"standard", 8, 2}, "standard-8x-4gb": {"standard", 8, 4},
+}
+
+// The machine at the size, as the API says it: its CPUs and memory, its size's ID and its kind.
+func (f fakeSize) on(m *api.Machine, id string) {
+	cpus, memory, kind := f.cpus, f.memoryGB, f.kind
+	m.CPUs, m.MemoryGB, m.SizeID, m.Kind = &cpus, &memory, &id, &kind
 	m.Size = &api.Size{CPUs: float64(cpus), MemoryGB: memory, DiskGB: 32}
 }
 
@@ -1474,13 +1640,14 @@ func (s *Server) forkMachine(w http.ResponseWriter, r *http.Request) {
 		Labels map[string]string `json:"labels"`
 		Backup *string           `json:"backup"`
 		CPUs   *int              `json:"cpus"`
+		Size   *string           `json:"size"`
 		WaitS  *float64          `json:"wait_s"`
 	}
 	if !decode(w, r, &in, true) || !waitOK(w, r, in.WaitS) {
 		return
 	}
-	if in.CPUs != nil && in.Backup == nil {
-		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "cpus is only for a fork from a backup: a fork of the machine as it is now keeps its size"})
+	if (in.CPUs != nil || in.Size != nil) && in.Backup == nil {
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "cpus and size are only for a fork from a backup: a fork of the machine as it is now keeps its size"})
 		return
 	}
 	s.once(w, r, body, func() (int, any, *Refusal) {
@@ -1495,10 +1662,8 @@ func (s *Server) forkMachine(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		switch {
-		case in.CPUs != nil && src.GPU != nil:
-			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "a GPU machine's CPUs come with its GPU: leave cpus out"}
 		case in.CPUs != nil && *in.CPUs == 16:
-			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "16 CPUs are not offered yet: choose 2, 4 or 8"}
+			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "CPU 16X is not offered yet: choose CPU 2X, 4X or 8X"}
 		case in.CPUs != nil && !slices.Contains([]int{2, 4, 8}, *in.CPUs):
 			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "cpus is 2, 4 or 8"}
 		}
@@ -1521,9 +1686,6 @@ func (s *Server) forkMachine(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case in.CPUs != nil:
 			resize(m, *in.CPUs)
-		case src.GPU != nil:
-			gpu := *src.GPU
-			m.GPU, m.CPUs, m.MemoryGB = &gpu, nil, nil
 		case src.CPUs != nil:
 			resize(m, *src.CPUs)
 		}
@@ -1668,15 +1830,42 @@ func (s *Server) personName() api.PersonName {
 
 func (s *Server) listRequests(w http.ResponseWriter, r *http.Request) {
 	open := r.URL.Query().Get("open") == "true"
+	kind := r.URL.Query().Get("kind")
+	if kind != "" && kind != api.RequestDeploy {
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "kind is deploy, or left out for forks and hand-offs"})
+		return
+	}
 	s.mu.Lock()
 	out := []api.Request{}
 	for i := len(s.Asks) - 1; i >= 0; i-- {
-		if q := s.Asks[i]; !open || q.State == "waiting" || q.State == "approved" {
+		q := s.Asks[i]
+		// (agents' calls on Deploy with ?kind=deploy alone; forks and hand-offs without it)
+		if (q.Kind == api.RequestDeploy) != (kind == api.RequestDeploy) {
+			continue
+		}
+		if !open || q.State == "waiting" || q.State == "approved" {
 			out = append(out, q)
 		}
 	}
 	s.mu.Unlock()
 	reply(w, 200, api.RequestList{Object: "list", Data: out})
+}
+
+func (s *Server) getRequest(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, q := range s.Asks {
+		if q.ID == r.PathValue("id") {
+			reply(w, 200, q)
+			return
+		}
+	}
+	refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "No such request"})
+}
+
+// Approve and Decline are a person's, signed in to the dashboard: the API refuses them to a key, as here.
+func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) {
+	refuse(w, r, Refusal{Status: 403, Code: "forbidden", Detail: "this is done signed in to the dashboard, not with a key"})
 }
 
 func (s *Server) askRequest(w http.ResponseWriter, r *http.Request) {
@@ -1701,6 +1890,27 @@ func (s *Server) askRequest(w http.ResponseWriter, r *http.Request) {
 		s.Asks = append(s.Asks, q)
 		return 201, q, nil
 	})
+}
+
+// DecideDeploy is the person's decision of an agent's call waiting for them on Deploy (kind deploy), as they make it signed in to the
+// dashboard - approved and made, done; or declined, nothing done - and false where no such call waits. The call itself is not made
+// here: what deploy_request reads of it is what this stands in for.
+func (s *Server) DecideDeploy(id string, approve bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, q := range s.Asks {
+		if q.ID != id || q.Kind != api.RequestDeploy || q.State != "waiting" {
+			continue
+		}
+		now, who := s.Now().UTC(), s.personName()
+		q.State, q.WaitingOn, q.DecidedBy, q.DoneAt = "declined", nil, &who, &now
+		if approve {
+			q.State = "done"
+		}
+		s.Asks[i] = q
+		return true
+	}
+	return false
 }
 
 // Approve is the OK of the person who made the key, of a request waiting for it, as they give it signed in to the dashboard: an ask then waits
@@ -1782,7 +1992,7 @@ func (s *Server) teamRules(w http.ResponseWriter, r *http.Request) {
 	}
 	rules, ok := s.Rules[id]
 	if !ok {
-		rules = api.TeamRules{Object: "team_rules", Project: id, HandOffs: "ask", Forks: "ask", GPUs: true, OpenInternet: true, Models: "any"}
+		rules = api.TeamRules{Object: "team_rules", Project: id, HandOffs: "ask", Forks: "ask", OpenInternet: true, Models: "any"}
 	}
 	reply(w, 200, rules)
 }
@@ -1997,6 +2207,10 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		return
 	}
+	if a := r.URL.Query().Get("archive"); a != "" {
+		s.sendFile(w, r, m.ID, r.URL.Query().Get("path"), a)
+		return
+	}
 	p, ok := filePath(w, r)
 	if !ok {
 		return
@@ -2005,7 +2219,7 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	b, found := s.files[m.ID+" "+p]
 	s.mu.Unlock()
 	if !found {
-		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such file in the machine"})
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such file: " + p})
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -2017,6 +2231,10 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
 	m := s.machine(w, r)
 	if m == nil {
+		return
+	}
+	if a := r.URL.Query().Get("archive"); a != "" {
+		s.takeFile(w, r, m.ID, r.URL.Query().Get("path"), a)
 		return
 	}
 	p, ok := filePath(w, r)
@@ -2038,15 +2256,21 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
-// secretView is a secret as answered: never its value.
+// secretView is a secret as answered: never its value. The machines and the deployments that name it.
 func (s *Server) secretView(name string, k *keptSecret) api.Secret {
-	used := []string{}
+	used, deployments := []string{}, []string{}
 	for _, m := range s.machines {
 		if slices.Contains(m.Secrets, name) {
 			used = append(used, m.ID)
 		}
 	}
-	return api.Secret{Object: "secret", Name: name, Machines: used, Outside: k.outside, EveryMachine: k.every, CreatedAt: k.created, UpdatedAt: k.updated}
+	for _, d := range s.Deploy.list {
+		if slices.Contains(d.Secrets, name) {
+			deployments = append(deployments, d.ID)
+		}
+	}
+	return api.Secret{Object: "secret", Name: name, Machines: used, Deployments: deployments, Outside: k.outside, EveryMachine: k.every,
+		CreatedAt: k.created, UpdatedAt: k.updated}
 }
 
 func (s *Server) listSecrets(w http.ResponseWriter, _ *http.Request) {
@@ -2142,6 +2366,9 @@ func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {
 	delete(s.secrets, name)
 	for _, m := range s.machines {
 		m.Secrets = slices.DeleteFunc(m.Secrets, func(x string) bool { return x == name })
+	}
+	for _, d := range s.Deploy.list {
+		d.Secrets = slices.DeleteFunc(d.Secrets, func(x string) bool { return x == name })
 	}
 	w.WriteHeader(204)
 }
@@ -2338,21 +2565,23 @@ func (s *Server) linkPort(w http.ResponseWriter, r *http.Request) {
 // AppToken is what turning openclaw on answers in `token`: made up, nobody's.
 const AppToken = "made-up-app-token"
 
-// appsOf is a machine's apps as the machine says them, as each is when the machine is new.
+// appsOf is a machine's apps as the machine says them, as each is when the machine is new: every one added, as the API says
+// the apps of a machine that carries them all (a test gives an AI app its size, and it is then added when it is turned on).
 func appsOf(machine string) []api.App {
 	web := func(name, title string, port int, path string) api.App {
 		off, url := false, portURL(machine, port)
-		return api.App{Object: "app", Machine: machine, Name: name, Title: title, Kind: "web", On: &off, Running: &off, Port: &port, Path: &path, URL: &url}
+		return api.App{Object: "app", Machine: machine, Name: name, Title: title, Kind: "web", On: &off, Running: &off, Port: &port, Path: &path, URL: &url,
+			Added: true}
 	}
 	off, on, ollama, codex, gemini := false, true, false, "codex", "gemini"
 	return []api.App{
 		web("desktop", "Desktop", 6901, "/vnc.html?autoconnect=1&resize=remote&reconnect=1"),
 		web("editor", "Code editor", 13337, "/"),
 		web("openclaw", "OpenClaw", 18789, "/"),
-		{Object: "app", Machine: machine, Name: "ollama", Title: "Ollama", Kind: "service", On: &ollama, Running: &off},
-		{Object: "app", Machine: machine, Name: "codex", Title: "Codex", Kind: "agent", On: &on, Running: &off, Command: &codex},
+		{Object: "app", Machine: machine, Name: "ollama", Title: "Ollama", Kind: "service", On: &ollama, Running: &off, Added: true},
+		{Object: "app", Machine: machine, Name: "codex", Title: "Codex", Kind: "agent", On: &on, Running: &off, Command: &codex, Added: true},
 		// as a terminal agent is said
-		{Object: "app", Machine: machine, Name: "gemini", Title: "Gemini CLI", Kind: "terminal", Command: &gemini},
+		{Object: "app", Machine: machine, Name: "gemini", Title: "Gemini CLI", Kind: "terminal", Command: &gemini, Added: true},
 	}
 }
 
@@ -2395,6 +2624,62 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, 200, map[string]any{"object": "list", "data": apps})
+}
+
+// accountApps are the apps the account's new machines are made with, in the order the API lists them: whether each comes with every
+// new machine, and its title and kind.
+var accountApps = []struct {
+	name, title, kind string
+	always            bool
+}{
+	{"tools", "Agent tools", "service", true}, {"cloud", "Local cloud", "service", true}, {"desktop", "Screen", "web", true},
+	{"editor", "Code editor", "web", true}, {"docker", "Docker", "service", true}, {"codex", "Codex", "agent", false},
+	{"gemini", "Gemini CLI", "agent", false}, {"qwen", "Qwen Code", "agent", false}, {"aider", "Aider", "agent", false},
+	{"goose", "Goose", "agent", false}, {"hermes", "Hermes Agent", "agent", false}, {"openclaw", "OpenClaw", "web", false},
+	{"ollama", "Ollama", "service", false},
+}
+
+func (s *Server) accountAppOf(i int) api.AccountApp {
+	a := accountApps[i]
+	logo := s.URL + "/assets/apps/" + a.name + ".png"
+	return api.AccountApp{Object: "account_app", Name: a.name, Title: a.title, Kind: a.kind, Logo: &logo, On: a.always || s.newApps[a.name], Default: a.always}
+}
+
+func (s *Server) listAccountApps(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data := []api.AccountApp{}
+	for i := range accountApps {
+		data = append(data, s.accountAppOf(i))
+	}
+	reply(w, 200, map[string]any{"object": "list", "data": data})
+}
+
+func (s *Server) setAccountApp(on bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var none struct{}
+		if !decode(w, r, &none, true) {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for i, a := range accountApps {
+			if a.name != r.PathValue("app") {
+				continue
+			}
+			if a.always {
+				refuse(w, r, Refusal{Status: 409, Code: "conflict", Detail: a.title + " comes with every new machine: it is not turned on or off here"})
+				return
+			}
+			if s.newApps == nil {
+				s.newApps = map[string]bool{}
+			}
+			s.newApps[a.name] = on
+			reply(w, 200, s.accountAppOf(i))
+			return
+		}
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such app"})
+	}
 }
 
 // noApps is the answer about a machine with no apps.
@@ -2456,6 +2741,10 @@ func (s *Server) turnApp(verb string) http.HandlerFunc {
 		case verb != "link" && a.Kind != "terminal":
 			on := verb == "on"
 			a.On, a.Running = &on, &on
+			if a.Bytes != nil {
+				// an AI app the machine says is added when wanted: added as it is turned on, taken out as it is turned off
+				a.Added = on
+			}
 			if a.KeysChanged != nil {
 				// its session ended, or begun again: never one begun with the keys from before
 				no := false
@@ -2492,6 +2781,147 @@ func (s *Server) turnApp(verb string) http.HandlerFunc {
 		}
 		reply(w, status, out)
 	}
+}
+
+// AddAppChange puts a change an agent made to a machine's apps in front of the ones the fake holds, as the API keeps them:
+// newest first.
+func (s *Server) AddAppChange(machine string, c api.AppChange) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appChanges[machine] = append([]api.AppChange{c}, s.appChanges[machine]...)
+}
+
+// AppChanges is the changes agents made to a machine's apps, as the fake holds them now.
+func (s *Server) AppChanges(machine string) []api.AppChange {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.appChanges[machine])
+}
+
+// Permissions is the leave keys and connected agents have on a machine, as the fake holds it now.
+func (s *Server) Permissions(machine string) []api.MachinePermission {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.permissions[machine])
+}
+
+func (s *Server) listMachinePermissions(w http.ResponseWriter, r *http.Request) {
+	m := s.machine(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	data := append([]api.MachinePermission{}, s.permissions[m.ID]...)
+	s.mu.Unlock()
+	reply(w, 200, map[string]any{"object": "list", "data": data})
+}
+
+// giveMachinePermission lets one of the account's keys, or a connected agent (any ags_ id here, named Codex), add and remove the
+// machine's AI apps. Given again, it is answered the same.
+func (s *Server) giveMachinePermission(w http.ResponseWriter, r *http.Request) {
+	m := s.machine(w, r)
+	if m == nil {
+		return
+	}
+	var in struct {
+		Permission string `json:"permission"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Permission != "apps" {
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: `permission is "apps": add and remove the machine's AI apps`})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := r.PathValue("holder")
+	h := api.PermissionHolder{ID: id, Kind: "connected_agent", Name: "Codex"}
+	if k := slices.IndexFunc(s.keys, func(k api.Key) bool { return k.ID == id }); k >= 0 {
+		h.Kind, h.Name = "key", s.keys[k].Name
+	} else if !strings.HasPrefix(id, "ags_") {
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such key or connected agent"})
+		return
+	}
+	held := s.permissions[m.ID]
+	if i := slices.IndexFunc(held, func(p api.MachinePermission) bool { return p.Holder.ID == id }); i >= 0 {
+		reply(w, 200, held[i])
+		return
+	}
+	p := api.MachinePermission{Object: "machine_permission", Machine: m.ID, Holder: h, Permission: "apps", GivenAt: s.Now().UTC()}
+	s.permissions[m.ID] = append(held, p)
+	reply(w, 200, p)
+}
+
+func (s *Server) takeMachinePermission(w http.ResponseWriter, r *http.Request) {
+	m := s.machine(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	held := s.permissions[m.ID]
+	i := slices.IndexFunc(held, func(p api.MachinePermission) bool { return p.Holder.ID == r.PathValue("holder") })
+	if i >= 0 {
+		s.permissions[m.ID] = slices.Delete(held, i, i+1)
+	}
+	s.mu.Unlock()
+	if i < 0 {
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such permission on this machine"})
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) listAppChanges(w http.ResponseWriter, r *http.Request) {
+	m := s.machine(w, r)
+	if m == nil {
+		return
+	}
+	s.mu.Lock()
+	data := append([]api.AppChange{}, s.appChanges[m.ID]...)
+	s.mu.Unlock()
+	reply(w, 200, map[string]any{"object": "list", "data": data})
+}
+
+// undoAppChange undoes an agent's change of a machine's apps while it can be: an app it added is taken out of the machine again,
+// and one it removed is added back and turned on.
+func (s *Server) undoAppChange(w http.ResponseWriter, r *http.Request) {
+	m := s.machine(w, r)
+	if m == nil {
+		return
+	}
+	var none struct{}
+	if !decode(w, r, &none, true) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changes := s.appChanges[m.ID]
+	i := slices.IndexFunc(changes, func(c api.AppChange) bool { return c.ID == r.PathValue("change") })
+	if i < 0 {
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such change"})
+		return
+	}
+	c := &changes[i]
+	now := s.Now().UTC()
+	switch {
+	case c.UndoneAt != nil:
+		refuse(w, r, Refusal{Status: 409, Code: "conflict", Detail: "this change is undone already"})
+		return
+	case !now.Before(c.UndoUntil):
+		refuse(w, r, Refusal{Status: 409, Code: "conflict", Detail: "this change can no longer be undone: an agent's change can be undone for 24 hours"})
+		return
+	}
+	apps := s.heldApps(m.ID)
+	if j := slices.IndexFunc(apps, func(a api.App) bool { return a.Name == c.App }); j >= 0 {
+		on := c.Change == "removed"
+		apps[j].Added = on
+		if apps[j].On != nil {
+			apps[j].On, apps[j].Running = &on, &on
+		}
+	}
+	c.UndoneAt, c.CanUndo = &now, false
+	reply(w, 200, *c)
 }
 
 // sshCertificate signs - in the test's sense, makes up - a certificate for a machine, so wm ssh-config can be driven
@@ -2705,6 +3135,61 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 		out["data"] = rows
 	}
 	reply(w, 200, out)
+}
+
+// Your notices, as the API answers them: the newest first, a page at a time, the unread alone with unread=true.
+func (s *Server) listNotices(w http.ResponseWriter, r *http.Request) {
+	limit, ok := page(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	unread := false
+	switch q.Get("unread") {
+	case "", "false":
+	case "true":
+		unread = true
+	default:
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "unread is true or false"})
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows := s.Notices
+	if after := q.Get("after"); after != "" {
+		i := slices.IndexFunc(rows, func(n api.Notice) bool { return n.ID == after })
+		if i < 0 {
+			refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "after is the `next` of the page before"})
+			return
+		}
+		rows = rows[i+1:]
+	}
+	out := []api.Notice{}
+	for _, n := range rows {
+		if !unread || n.ReadAt == nil {
+			out = append(out, n)
+		}
+	}
+	var next *string
+	if len(out) > limit {
+		next, out = api.Ptr(out[limit-1].ID), out[:limit]
+	}
+	reply(w, 200, map[string]any{"object": "list", "data": out, "next": next})
+}
+
+// One of your notices marked read, the time it was first kept; one the fake does not hold is no such notice.
+func (s *Server) readNotice(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.Notices, func(n api.Notice) bool { return n.ID == r.PathValue("id") })
+	if i < 0 {
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such notice"})
+		return
+	}
+	if s.Notices[i].ReadAt == nil {
+		s.Notices[i].ReadAt = api.Ptr(s.Now().UTC())
+	}
+	reply(w, 200, s.Notices[i])
 }
 
 // The audit as a file, as the API exports it: a year at most, the last one when since is left out; CSV with every

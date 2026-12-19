@@ -139,6 +139,35 @@ func (c *Client) DeleteMachine(ctx context.Context, machine string) error {
 	return c.decode(ctx, call{method: http.MethodDelete, path: "/v1/machines/" + id, timeout: callTimeout}, nil)
 }
 
+// MachineDeleted is what a delete of a machine that is kept answers: an agent's delete of its person's machine keeps it for 24 hours.
+type MachineDeleted struct {
+	State           string     `json:"state"`
+	RestorableUntil *time.Time `json:"restorable_until"`
+	Message         string     `json:"message"`
+}
+
+// DeleteMachineKept deletes a machine as DeleteMachine does, and says whether it is kept: the answer of an agent's delete of its person's
+// machine names until when its person can restore it (RestoreMachine); nil for a delete that is for good.
+func (c *Client) DeleteMachineKept(ctx context.Context, machine string) (*MachineDeleted, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return nil, err
+	}
+	var out MachineDeleted
+	if err := c.decode(ctx, call{method: http.MethodDelete, path: "/v1/machines/" + id, timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	if out.State == "" {
+		return nil, nil
+	}
+	return &out, nil
+}
+
+// RestoreMachine brings back a machine an agent deleted, within 24 hours of it: archived, as it was held. A person's call.
+func (c *Client) RestoreMachine(ctx context.Context, machine string) (*Machine, error) {
+	return c.machineCall(ctx, http.MethodPost, machine, "/restore", nil, callTimeout, true)
+}
+
 // StartMachine runs a paused, stopped or archived machine again. waitS is as in MachineCreate.
 func (c *Client) StartMachine(ctx context.Context, machine string, waitS *float64) (*Machine, error) {
 	var body any
@@ -376,6 +405,70 @@ func (c *Client) WriteFile(ctx context.Context, machine, path string, r io.Reade
 		stream: r, size: size}, nil)
 }
 
+// ReadFolder reads a folder of a machine as one archive, as a stream: path is home or work, or a folder in either, and
+// archive is "tar" or "tar.gz". The folder is packed in the machine first, so a big one takes a while to begin.
+func (c *Client) ReadFolder(ctx context.Context, machine, path, archive string) (*File, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/v1/machines/" + id + "/files", query: url.Values{"path": {path}, "archive": {archive}},
+		accept: "application/octet-stream"})
+	if err != nil {
+		return nil, err
+	}
+	return &File{ReadCloser: res.Body, Size: res.ContentLength}, nil
+}
+
+// WriteFolder unpacks an archive - size bytes from r, a tar or a tar.gz - into a folder of a machine, made where it is
+// not there, as a stream. It is sent again after a failed try only when r can be wound back.
+func (c *Client) WriteFolder(ctx context.Context, machine, path, archive string, r io.Reader, size int64) error {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return err
+	}
+	if size < 0 {
+		return &Error{Code: CodeInvalidRequest, Detail: "the archive's length is needed to send it"}
+	}
+	return c.decode(ctx, call{method: http.MethodPut, path: "/v1/machines/" + id + "/files",
+		query: url.Values{"path": {path}, "archive": {archive}}, stream: r, size: size}, nil)
+}
+
+// Transfer is a link that moves a file or a folder of a machine once, with no key, until it runs out.
+type Transfer struct {
+	Object    string  `json:"object"`
+	URL       string  `json:"url"`
+	Method    string  `json:"method"`
+	Machine   string  `json:"machine"`
+	Path      string  `json:"path"`
+	Archive   *string `json:"archive"`
+	ExpiresAt string  `json:"expires_at"`
+	// the most an upload takes, in bytes; nil for a download
+	MostBytes *int64 `json:"most_bytes"`
+}
+
+// TransferCreate asks for a link: GET to download, PUT to upload; Archive for a folder, as "tar" or "tar.gz".
+type TransferCreate struct {
+	Path       string  `json:"path"`
+	Method     string  `json:"method"`
+	Archive    *string `json:"archive,omitempty"`
+	ExpiresInS *int    `json:"expires_in_s,omitempty"`
+}
+
+// CreateTransfer makes a link that moves a file of a machine - or a folder, as one archive - once, with no key: for an
+// agent, whose own program then moves the bytes. It is never sent twice, each try being another link.
+func (c *Client) CreateTransfer(ctx context.Context, machine string, t TransferCreate) (*Transfer, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return nil, err
+	}
+	var out Transfer
+	if err := c.decode(ctx, call{method: http.MethodPost, path: "/v1/machines/" + id + "/transfers", in: t, timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListPorts is a machine's ports open at web addresses, lowest first.
 func (c *Client) ListPorts(ctx context.Context, machine string) ([]Port, error) {
 	id, err := segment("machine", machine)
@@ -432,8 +525,9 @@ func (c *Client) LinkPort(ctx context.Context, machine string, port int, l PortL
 	return &out, nil
 }
 
-// How long turning an app on may take: the app starts, and the API waits for it up to a minute.
-const appOnTimeout = 2 * time.Minute
+// How long turning an app on may take: an AI app not in the machine is added first, then the app starts, and the API waits
+// for it up to three minutes.
+const appOnTimeout = 4 * time.Minute
 
 // How long showing an app may take: the API waits two minutes for the machine, which may start its desktop first.
 const appShowTimeout = 3 * time.Minute
@@ -450,6 +544,34 @@ func (c *Client) ListApps(ctx context.Context, machine string) ([]App, error) {
 		return nil, err
 	}
 	return out.Data, nil
+}
+
+// ListAccountApps is every app and whether it is on in the machines the account makes from now on: a new machine comes with
+// the agent tools, the local cloud, the screen, the code editor and Docker, and with the AI apps and Ollama off until they are
+// turned on here.
+func (c *Client) ListAccountApps(ctx context.Context) ([]AccountApp, error) {
+	var out Page[AccountApp]
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/apps", timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// SetAccountApp turns an app on or off in the machines the account makes from now on; machines already made keep theirs.
+// Turning one on that is on, or off that is off, is the same, so the call is safe to send again.
+func (c *Client) SetAccountApp(ctx context.Context, app string, on bool) (*AccountApp, error) {
+	if !ValidAppName(app) {
+		return nil, &Error{Code: CodeInvalidRequest, Detail: strconv.Quote(app) + " is not an app's name: lower-case letters, digits and -, at most 32"}
+	}
+	way := "/off"
+	if on {
+		way = "/on"
+	}
+	var out AccountApp
+	if err := c.decode(ctx, call{method: http.MethodPost, path: "/v1/apps/" + app + way, replay: true, timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // TurnAppOn turns an app on, with the machine's secrets in its environment as a command has them. A web app's port
@@ -491,6 +613,89 @@ func (c *Client) ShowApp(ctx context.Context, machine, app string) (*App, error)
 	}
 	var out App
 	if err := c.decode(ctx, call{method: http.MethodPost, path: path + "/show", replay: true, timeout: appShowTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListMachinePermissions is the keys and connected agents that may add and remove a machine's AI apps. A person's call: an
+// agent's is refused.
+func (c *Client) ListMachinePermissions(ctx context.Context, machine string) ([]MachinePermission, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return nil, err
+	}
+	var out Page[MachinePermission]
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/machines/" + id + "/permissions", timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// GiveMachinePermission lets a key (key_...) or a connected agent (ags_...) add and remove a machine's AI apps, and nothing
+// else of the machine's. Giving it again is the same, so the call is safe to send again.
+func (c *Client) GiveMachinePermission(ctx context.Context, machine, holder string) (*MachinePermission, error) {
+	path, err := permissionPath(machine, holder)
+	if err != nil {
+		return nil, err
+	}
+	var out MachinePermission
+	cl := call{method: http.MethodPut, path: path, in: map[string]string{"permission": "apps"}, replay: true, timeout: callTimeout}
+	if err := c.decode(ctx, cl, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TakeMachinePermission takes a key's or a connected agent's leave on a machine away, at once.
+func (c *Client) TakeMachinePermission(ctx context.Context, machine, holder string) error {
+	path, err := permissionPath(machine, holder)
+	if err != nil {
+		return err
+	}
+	return c.decode(ctx, call{method: http.MethodDelete, path: path, timeout: callTimeout}, nil)
+}
+
+func permissionPath(machine, holder string) (string, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return "", err
+	}
+	h, err := segment("key or connected agent", holder)
+	if err != nil {
+		return "", err
+	}
+	return "/v1/machines/" + id + "/permissions/" + h, nil
+}
+
+// ListAppChanges is the AI apps agents added to a machine and removed from it, newest first, each with whether its person can
+// still undo it.
+func (c *Client) ListAppChanges(ctx context.Context, machine string) ([]AppChange, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return nil, err
+	}
+	var out Page[AppChange]
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/machines/" + id + "/app-changes", timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
+}
+
+// UndoAppChange undoes an agent's change of a machine's apps, for 24 hours after it: an app it added is taken out again, and one
+// it removed is added back - which may take as long as turning it on. A person's call.
+func (c *Client) UndoAppChange(ctx context.Context, machine, change string) (*AppChange, error) {
+	id, err := segment("machine", machine)
+	if err != nil {
+		return nil, err
+	}
+	ch, err := segment("change", change)
+	if err != nil {
+		return nil, err
+	}
+	var out AppChange
+	path := "/v1/machines/" + id + "/app-changes/" + ch + "/undo"
+	if err := c.decode(ctx, call{method: http.MethodPost, path: path, in: struct{}{}, timeout: appOnTimeout}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

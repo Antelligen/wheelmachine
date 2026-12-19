@@ -153,12 +153,9 @@ func (a *app) machinesTypes(ctx context.Context, args []string) error {
 	}
 	t := a.table("NAME", "SIZE", "INTERNET", "SLEEPS", "ARCHIVES", "APPS")
 	for _, k := range kinds {
-		size := "GPU"
-		switch {
-		case k.GPU != nil:
-			size = *k.GPU
-		case k.CPUs != nil:
-			size = strconv.Itoa(*k.CPUs) + " CPUs"
+		size := "-"
+		if k.CPUs != nil {
+			size = "CPU " + strconv.Itoa(*k.CPUs) + "X"
 		}
 		sleeps, away, apps := "never", "-", "as new"
 		if k.IdleAfterS != nil {

@@ -115,19 +115,22 @@ const (
 // docsSaidWhole times, and so does a one-word query at the start of a page whose title has that word. Each page gives its best part, but
 // a section near as good as its start (docsSection) is given in the start's place; a page gives its next part too when that is as good as
 // docsAnother of its best; and the page found first by its start gives its best section, when that is as good as docsSecond of the start.
-// A page with less than docsClose of the best page's worth is left out.
+// A page with less than docsClose of the best page's worth is left out. A query that comes to one word, its asking words aside, counts
+// docsHeadingAsked times in the part whose heading is that word alone: "how do forks work" is asked of Forks, which comes before a part
+// near as good that is called by more (Forks wait for an OK), and never before one that answers it much better.
 const (
-	docsUnknown    = 3.0
-	docsHoldMost   = 2.0
-	docsEnough     = 0.6
-	docsEnoughSure = 0.4
-	docsSure       = 2.5
-	docsHeld       = 2.0
-	docsClose      = 0.15
-	docsSaidWhole  = 3.0
-	docsSection    = 0.65
-	docsSecond     = 0.5
-	docsAnother    = 0.6
+	docsUnknown      = 3.0
+	docsHoldMost     = 2.0
+	docsEnough       = 0.6
+	docsEnoughSure   = 0.4
+	docsSure         = 2.5
+	docsHeld         = 2.0
+	docsClose        = 0.15
+	docsSaidWhole    = 3.0
+	docsHeadingAsked = 1.05
+	docsSection      = 0.65
+	docsSecond       = 0.5
+	docsAnother      = 0.6
 )
 
 // How a line counts toward a passage: a word in what opens it, a row's first cell or an opening bold, says what the line is about (docsLineSays),
@@ -1129,6 +1132,8 @@ func (x *docsIndex) rank(query string, terms []string) []docsRanked {
 		score := plain
 		if part.head == head || asName && strings.Contains(part.said, wholeSaid) || route != "" && part.route == route {
 			score *= docsSaidWhole
+		} else if len(terms) == 1 && part.head == terms[0] {
+			score *= docsHeadingAsked
 		}
 		byPage[part.page] = append(byPage[part.page], docsRanked{at: int32(i), score: score, plain: plain})
 	}

@@ -8,6 +8,9 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -53,13 +56,35 @@ const (
 // The longest message read; a tool's arguments (a file written) can be large, but not without end.
 const maxMessage = 64 << 20
 
-const instructions = "Wheelmachine machines on this account: make them, run commands in them, read and write their files, " +
-	"see and work their desktops, pause, start, stop, fork, back up and delete them. A machine is named by its id (m_...) or its name; file paths " +
-	"begin home/ (the machine's home) or work/ (where commands start). Running time is charged by the second while a " +
-	"machine runs: pause or stop machines that are not in use. A machine's commands get the account's secrets it was given " +
-	"as environment variables, so a command there can read them; these tools name secrets, and never take a value. Errors " +
-	"come back as results with " +
-	"isError and the API's code. search_docs looks in the docs: use it rather than guess a flag, a route or a limit."
+// What every agent is told the moment it connects, before it does anything: how Wheelmachine is made - a person's machines,
+// and the sandboxes its agents work in - the rules that hold, and the tools for each part (the owner, 29 Nov: every agent
+// knows the architecture before it starts, with nobody telling it). Served as is by the hosted server too (mcp_tools.json).
+const instructions = "Wheelmachine gives a person their own computers in the cloud, called machines, and gives their agents " +
+	"sandboxes. Know this before you start. A machine is the person's own computer: their files, their programs, their " +
+	"desktop. A sandbox is a live copy of one of their machines, made for an agent in about a second, with its files and " +
+	"its running programs, and none of its secrets unless they are asked for: you work there, freely. You never run " +
+	"commands in a person's machine itself, nor read or write its files: make a sandbox of it (create_sandbox), work in " +
+	"the sandbox (run_command, read_file, write_file, take_screenshot, use_screen, with the sandbox's id as the machine), " +
+	"and when the work is done, apply it (apply_sandbox). Your changes then land in the machine at once, all of them or " +
+	"none, and the person can undo them for 24 hours. Where the machine changed the same lines meanwhile, nothing lands: " +
+	"your sandbox is brought up to date with those lines marked, and the answer shows each clashing region and the " +
+	"machine's own change - fix the marked lines and apply again. sandbox_changes shows what you changed; save_sandbox " +
+	"and rewind_sandbox go back to an earlier point; delete_sandbox throws the work away. You may make, pause and delete " +
+	"a person's machines; one you delete is kept 24 hours for the person to bring back. In a machine or a sandbox, " +
+	"commands start in work/ (its work folder) and home/ is its home folder, both on its own disk, with its whole system: " +
+	"what you install stays, and df / shows the room left; Docker runs inside; its user has sudo with no password, and a " +
+	"command runs as root with root on run_command, or by default in a machine or sandbox made with root (root false runs " +
+	"it as its user there). create_sandbox's disk_gb gives a sandbox a bigger disk. A sandbox nothing has used for about half a minute sleeps, its " +
+	"memory let go, and wakes on its next command; a job (start_job) or a program talking over the network keeps it " +
+	"awake. A sandbox is charged while it is awake, and costs nothing asleep; a machine is charged by the second while " +
+	"it runs: pause or stop machines that are not in use. For many steps at once - ten sandboxes, a command in each, the " +
+	"results gathered - use run_code (Code Mode) rather than one call at a time. run_ci and watch_ci run a repository's " +
+	"checks on Wheelflow's own CI machines, made for CI and CD alone: warm copies of its worker, 2 CPUs and 8 GB for a " +
+	"repository set up now (setup_ci, set_ci; list_sizes lists them under ci). Run its checks there, not in a sandbox. " +
+	"list_repositories and open_pull_request work with the person's code. A " +
+	"machine's commands get the account's secrets it was given as environment variables, so a command there can read " +
+	"them; these tools name secrets, and never take a value. Errors come back as results with isError and the API's " +
+	"code. search_docs looks in the docs: use it rather than guess a flag, a route or a limit."
 
 // What a client is told: Deploy's words with its tools, once they are offered.
 func serverInstructions() string {
@@ -73,6 +98,28 @@ type implementation struct {
 	Name    string `json:"name"`
 	Title   string `json:"title,omitempty"`
 	Version string `json:"version"`
+	// its icon, which MCP's revisions since 2025-11-25 let a server name: an app that lists the server beside its name shows it
+	Icons []icon `json:"icons,omitempty"`
+}
+
+type icon struct {
+	Src      string   `json:"src"`
+	MimeType string   `json:"mimeType"`
+	Sizes    []string `json:"sizes"`
+}
+
+// Wheelmachine's icon, at the API's address: the PNGs, which every app that shows icons reads, largest first, then the
+// drawing itself, for an app that reads SVG. None at an address that is not one, which the client refuses too.
+func icons(base string) []icon {
+	base = strings.TrimRight(base, "/")
+	if u, err := url.Parse(base); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil
+	}
+	return []icon{
+		{Src: base + "/icon-512.png", MimeType: "image/png", Sizes: []string{"512x512"}},
+		{Src: base + "/icon-192.png", MimeType: "image/png", Sizes: []string{"192x192"}},
+		{Src: base + "/favicon.svg", MimeType: "image/svg+xml", Sizes: []string{"any"}},
+	}
 }
 
 type message struct {
@@ -112,12 +159,14 @@ type running struct {
 }
 
 type server struct {
-	tools   []tool
-	byName  map[string]*tool
-	connect func() (*api.Client, error)
-	log     *log.Logger
-	info    implementation
-	grace   time.Duration // how long requests still running may finish after standard input ends
+	tools []tool
+	// a team's databases' tools (tools_databases.go): called by name always, listed where databases are open (databasesOpenTo)
+	databases []tool
+	byName    map[string]*tool
+	connect   func() (*api.Client, error)
+	log       *log.Logger
+	info      implementation
+	grace     time.Duration // how long requests still running may finish after standard input ends
 
 	outMu sync.Mutex
 	out   *json.Encoder
@@ -126,19 +175,68 @@ type server struct {
 	session string // the version agreed by initialize; "" before one
 	running map[string]*running
 	client  *api.Client
+	// whether a team's databases are open to the account of the key `client` holds, as the API answered (databasesOpenTo)
+	dbFor  *api.Client
+	dbOpen bool
 
 	wg    sync.WaitGroup
 	calls chan struct{} // tool calls at once
+
+	// whether CI's tools are listed and called: known once the API has answered the one call askCI makes as wm-mcp starts, and
+	// shut where it answered that CI is not open (tools_ci.go). Nil where nothing was asked: they are listed.
+	ciAsked chan struct{}
+	ciShut  bool
 }
 
 func newServer(logger *log.Logger, connect func() (*api.Client, error)) *server {
-	s := &server{tools: offered(), connect: connect, log: logger, grace: 30 * time.Second, running: map[string]*running{},
-		info: implementation{Name: "wheelmachine", Title: "Wheelmachine", Version: api.Version}, calls: make(chan struct{}, 16)}
-	s.byName = make(map[string]*tool, len(s.tools))
+	s := &server{tools: offered(), databases: databaseTools(), connect: connect, log: logger, grace: 30 * time.Second,
+		running: map[string]*running{}, info: implementation{Name: "wheelmachine", Title: "Wheelmachine", Version: api.Version, Icons: icons(api.BaseURL(os.Getenv))},
+		calls: make(chan struct{}, 16)}
+	s.byName = make(map[string]*tool, len(s.tools)+len(s.databases))
 	for i := range s.tools {
 		s.byName[s.tools[i].Name] = &s.tools[i]
 	}
+	for i := range s.databases {
+		s.byName[s.databases[i].Name] = &s.databases[i]
+	}
 	return s
+}
+
+// How long tools/list waits for the API to say whether a team's databases are open to the key's account.
+const databasesAskTimeout = 10 * time.Second
+
+// databasesOpenTo says whether a team's databases are open to the account of the key this server runs with, as the API says it:
+// GET /v1/databases answers a list there - or 403, to a key that may not read them - and 501 not_open where they are not (404
+// where the API has no such route). The hosted server lists their tools only where they are open, so that nothing tells an
+// account of them before they open to it, and so does this one. It is asked once a key; where it cannot tell - no key, no
+// answer, a key that does not work or a refusal of another kind - it says no, and asks again the next time.
+func (s *server) databasesOpenTo(ctx context.Context) bool {
+	c, err := s.apiClient()
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	known, open := s.dbFor == c, s.dbOpen
+	s.mu.Unlock()
+	if known {
+		return open
+	}
+	ctx, cancel := context.WithTimeout(ctx, databasesAskTimeout)
+	defer cancel()
+	_, err = c.Raw(ctx, http.MethodGet, "/v1/databases", url.Values{"limit": {"1"}}, nil)
+	var e *api.Error
+	switch {
+	case err == nil, errors.As(err, &e) && e.Status == http.StatusForbidden:
+		open = true
+	case errors.As(err, &e) && (e.Status == http.StatusNotImplemented || e.Status == http.StatusNotFound):
+		open = false
+	default:
+		return false
+	}
+	s.mu.Lock()
+	s.dbFor, s.dbOpen = c, open
+	s.mu.Unlock()
+	return open
 }
 
 // serve reads a message a line from in and writes a message a line to out, until in ends. Requests still running
@@ -386,9 +484,11 @@ func (s *server) request(ctx context.Context, method string, params json.RawMess
 		out = map[string]any{"supportedVersions": supportedVersions(), "capabilities": map[string]any{"tools": map[string]any{"listChanged": false}},
 			"instructions": serverInstructions(), "ttlMs": 3600000, "cacheScope": "public"}
 	case "tools/list":
-		out = map[string]any{"tools": s.tools}
+		out = map[string]any{"tools": s.listed(ctx)}
 		if e.modern {
-			out["ttlMs"], out["cacheScope"] = 3600000, "public"
+			// (the list is the key's own, as a team's databases are listed where they are open to its account alone: no cache gives
+			// it another)
+			out["ttlMs"], out["cacheScope"] = 3600000, "private"
 		}
 	case "tools/call":
 		if out, rerr = s.call(ctx, params); rerr != nil {
@@ -458,6 +558,9 @@ func (s *server) call(ctx context.Context, params json.RawMessage) (map[string]a
 		return nil, &rpcError{Code: codeInvalidParams, Message: "Invalid params: tools/call needs the tool's name"}
 	}
 	t, ok := s.byName[p.Name]
+	if ok && ciToolNames[p.Name] && s.ciClosed(ctx) {
+		ok = false // (as the hosted server knows none of CI's tools while CI is not open)
+	}
 	if !ok {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "Unknown tool: " + printable(p.Name)}
 	}

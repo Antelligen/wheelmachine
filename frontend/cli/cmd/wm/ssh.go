@@ -19,7 +19,8 @@ func (a *app) ssh(ctx context.Context, args []string) error {
 	fs := a.flags("ssh", "wm ssh <machine> [flags] [-- <command> [args...]]", "Open an interactive shell in a machine, or "+
 		"run one command on a terminal. The local terminal is put into raw mode and follows window changes; wm exits with "+
 		"the command's exit code.")
-	root := fs.Bool("root", false, "open it as root inside the machine")
+	root := fs.Bool("root", false, "open it as root inside the machine; --root=false as its user; left out, as the machine runs its "+
+		"terminals: as root on a machine made with --root, else as its user")
 	cwd := fs.String("cwd", "", "where it starts, an absolute `path`; the work folder when left out")
 	termKind := fs.String("term", "", "the terminal's kind (TERM); the local $TERM when left out")
 	machine, command, err := parseHead(fs, args)
@@ -30,21 +31,34 @@ func (a *app) ssh(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	opts := api.TerminalOptions{Command: command, Cwd: *cwd, Term: or(*termKind, a.getenv("TERM"))}
-	if *root {
-		opts.User = "root"
-	}
+	opts := api.TerminalOptions{Command: command, Cwd: *cwd, Term: or(*termKind, a.getenv("TERM")), User: userAsked(fs, *root)}
+	return a.onTerminal(ctx, func(cols, rows int) (*api.Terminal, error) {
+		opts.Cols, opts.Rows = cols, rows
+		return c.OpenTerminal(ctx, id, opts)
+	})
+}
 
+// onTerminal drives a terminal that `open` opens, with the local window's size where there is one (0 and 0 where there is none):
+// the local terminal in raw mode and following window changes while it is open, what is typed sent to it and what it shows
+// written out until it ends; then wm's exit is its command's exit code, or 1 with why it closed.
+func (a *app) onTerminal(ctx context.Context, open func(cols, rows int) (*api.Terminal, error)) error {
+	return a.onTerminalFrom(ctx, a.stdin, open)
+}
+
+// onTerminalFrom is onTerminal with what is typed read from keys, in place of stdin itself: wm run reads stdin through a
+// reader of its own, so that what is typed once the terminal has ended reaches the question it asks then.
+func (a *app) onTerminalFrom(ctx context.Context, keys io.Reader, open func(cols, rows int) (*api.Terminal, error)) error {
 	stdin, stdinIsTTY := a.stdin.(*os.File)
 	stdout, stdoutIsTTY := a.stdout.(*os.File)
 	interactive := stdinIsTTY && term.IsTerminal(stdin) && stdoutIsTTY && term.IsTerminal(stdout)
+	cols, rows := 0, 0
 	if interactive {
-		if cols, rows, err := term.Size(stdout); err == nil {
-			opts.Cols, opts.Rows = cols, rows
+		if c, r, err := term.Size(stdout); err == nil {
+			cols, rows = c, r
 		}
 	}
 
-	t, err := c.OpenTerminal(ctx, id, opts)
+	t, err := open(cols, rows)
 	if err != nil {
 		return err
 	}
@@ -61,7 +75,7 @@ func (a *app) ssh(ctx context.Context, args []string) error {
 
 	// keystrokes to the machine, until stdin ends or the context is cancelled
 	typing := make(chan error, 1)
-	go func() { typing <- pumpStdin(ctx, a.stdin, t) }()
+	go func() { typing <- pumpStdin(ctx, keys, t) }()
 
 	// the program's output to the screen, until it ends
 	out := a.stdout.(io.Writer)

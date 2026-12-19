@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -34,7 +35,8 @@ type RequestMachine struct {
 }
 
 // WaitingOn is whose OK a request waits on: the person who made the key (asker), by name, for one given or asked with a key - approved in
-// the dashboard, signed in - its holder, by name, a manager (for a fork, a full manager) or an admin.
+// the dashboard, signed in - its holder, by name, a manager (for a fork, a full manager), an admin, or for an agent's call on Deploy
+// a person who could make it themselves (person).
 type WaitingOn struct {
 	Who  string  `json:"who"`
 	Name *string `json:"name"`
@@ -42,19 +44,20 @@ type WaitingOn struct {
 
 // Request is a request, in an organisation, to fork a machine for someone or to hand it off to them: given by its holder
 // (or one above them), or asked for by the person who would get it - or a member's fork of a machine they hold, its
-// Holder and Receiver both them, made once it is approved: from the machine as it is then, or from the Backup asked.
+// Holder and Receiver both them, made once it is approved: from the machine as it is then, or from the Backup asked. Of
+// kind deploy, in any account, it is an agent's call on Deploy that its person's rules made wait for approval (DeployRules):
+// Rule, What, Call and Agent say it, and Result is the id its answer named once it was made.
 type Request struct {
 	ID          string          `json:"id"`
 	Object      string          `json:"object"`
-	Kind        string          `json:"kind"` // fork or hand_off
-	Way         string          `json:"way"`  // give, ask, or back: a machine handed off, back with the one who handed it off
+	Kind        string          `json:"kind"` // fork, hand_off or deploy
+	Way         string          `json:"way"`  // give, ask, or back: a machine handed off, back with the one who handed it off; agent for deploy
 	Machine     *RequestMachine `json:"machine"`
 	Holder      PersonName      `json:"holder"`
 	Receiver    PersonName      `json:"receiver"`
 	AskedBy     PersonName      `json:"asked_by"`
 	FromTeam    *string         `json:"from_team"`
 	ToTeam      *string         `json:"to_team"`
-	GPU         bool            `json:"gpu"`
 	Why         string          `json:"why"`
 	State       string          `json:"state"`
 	WaitingOn   *WaitingOn      `json:"waiting_on"`
@@ -69,16 +72,56 @@ type Request struct {
 	CreatedAt   time.Time       `json:"created_at"`
 	ExpiresAt   time.Time       `json:"expires_at"`
 	DoneAt      *time.Time      `json:"done_at"`
+	// for an agent's call on Deploy (kind deploy), nil for every other: the rule it waits under, what it does in plain words,
+	// the call as the agent made it, the agent as its person was shown it, and the deployment and the deploy project it is
+	// done to - the deployment nil for a new one
+	Rule          *string       `json:"rule"`
+	What          *string       `json:"what"`
+	Call          *RequestCall  `json:"call"`
+	Agent         *RequestAgent `json:"agent"`
+	Deployment    *string       `json:"deployment"`
+	DeployProject *string       `json:"deploy_project"`
+}
+
+// RequestCall is an agent's call on Deploy as it made it, and the API's status once it was made (nil before).
+type RequestCall struct {
+	Method string          `json:"method"`
+	Path   string          `json:"path"`
+	Body   json.RawMessage `json:"body"` // what it sent, as JSON; null for nothing
+	Status *int            `json:"status"`
+}
+
+// RequestAgent is the agent that made a call, as its person was shown it when they let it sign in.
+type RequestAgent struct {
+	Name string  `json:"name"`
+	Kind string  `json:"kind"` // known, this_computer or unknown; key for an agent given a key, named by the key's name
+	Logo *string `json:"logo"`
 }
 
 // The kinds and states of a request.
 const (
 	RequestFork    = "fork"
 	RequestHandOff = "hand_off"
+	RequestDeploy  = "deploy" // an agent's call on Deploy, waiting for approval or decided
 )
 
 // StateWords is a request's state in the words the dashboard says it: whose OK it waits for, or how it ended.
 func (q Request) StateWords() string {
+	if q.Kind == RequestDeploy {
+		switch q.State {
+		case "waiting":
+			return "Waiting for approval"
+		case "approved":
+			return "Approved"
+		case "done":
+			return "Done"
+		case "declined":
+			return "Declined"
+		case "expired":
+			return "Expired"
+		}
+		return "Failed"
+	}
 	switch q.State {
 	case "waiting":
 		if q.WaitingOn != nil && q.WaitingOn.Who == "asker" {
@@ -158,13 +201,12 @@ type RequestAsk struct {
 
 // TeamRules is a team's rules: whether its machines are handed off freely (free), with a manager's OK (ask) or not at all
 // (off); whether its members fork them - every fork waiting for the OK of a full manager of the team, an owner or an
-// admin (ask) - or not at all (off); whether GPU machines and open internet are allowed in it; and its budget.
+// admin (ask) - or not at all (off); whether open internet is allowed in it; and its budget.
 type TeamRules struct {
 	Object         string      `json:"object"`
 	Project        string      `json:"project"`
 	HandOffs       string      `json:"hand_offs"`
 	Forks          string      `json:"forks"` // ask or off, never free
-	GPUs           bool        `json:"gpus"`
 	OpenInternet   bool        `json:"open_internet"`
 	Currency       string      `json:"currency"`     // the organisation's, which MonthBudget and Spent are in
 	MonthBudget    *float64    `json:"month_budget"` // nil for no budget
@@ -236,9 +278,24 @@ func (c *Client) back(ctx context.Context, machine, route string, b BackTo) (*Re
 	return &out, nil
 }
 
-// ListRequests is a page of the requests the key sees, the newest first: those still open alone when `open`.
+// ListRequests is a page of the requests the key sees, the newest first: those still open alone when `open`. They are forks
+// and hand-offs, an organisation's alone; agents' calls on Deploy are ListDeployRequests'.
 func (c *Client) ListRequests(ctx context.Context, open bool, p ListParams) (*RequestList, error) {
+	return c.listRequests(ctx, "", open, p)
+}
+
+// ListDeployRequests is a page of the agents' calls on Deploy that their person's rules made wait for approval, those decided
+// too unless `open`, the newest first, in any account: in an organisation, those of the person's own agents and of deployments
+// they see, and every one to owners and admins.
+func (c *Client) ListDeployRequests(ctx context.Context, open bool, p ListParams) (*RequestList, error) {
+	return c.listRequests(ctx, RequestDeploy, open, p)
+}
+
+func (c *Client) listRequests(ctx context.Context, kind string, open bool, p ListParams) (*RequestList, error) {
 	q := url.Values{}
+	if kind != "" {
+		q.Set("kind", kind)
+	}
 	if open {
 		q.Set("open", "true")
 	}
@@ -259,6 +316,50 @@ func (c *Client) ListRequests(ctx context.Context, open bool, p ListParams) (*Re
 func (c *Client) AskRequest(ctx context.Context, a RequestAsk) (*Request, error) {
 	var out Request
 	cl := call{method: http.MethodPost, path: "/v1/requests", in: a, create: true, idemKey: a.IdempotencyKey, timeout: callTimeout}
+	if err := c.decode(ctx, cl, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetRequest is a request as it is now: an agent reads what came of its call on Deploy so.
+func (c *Client) GetRequest(ctx context.Context, request string) (*Request, error) {
+	id, err := segment("request", request)
+	if err != nil {
+		return nil, err
+	}
+	var out Request
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/requests/" + id, timeout: callTimeout}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RequestDecision is a decision's own words (Why), and for an ask its holder's pick of a machine (Machine).
+type RequestDecision struct {
+	Machine string `json:"machine,omitempty"`
+	Why     string `json:"why,omitempty"`
+}
+
+// ApproveRequest approves the step a request waits on. It is a person's, signed in to the dashboard: the API refuses it with a
+// key (forbidden). An agent's call on Deploy approved is made then, with every check made again: a call that fails now is
+// refused (conflict), and the request ends failed. The same decision sent again answers the request as it is.
+func (c *Client) ApproveRequest(ctx context.Context, request string, d RequestDecision) (*Request, error) {
+	return c.decide(ctx, request, "approve", d)
+}
+
+// DeclineRequest declines the step a request waits on, as ApproveRequest approves it: the request ends.
+func (c *Client) DeclineRequest(ctx context.Context, request string, d RequestDecision) (*Request, error) {
+	return c.decide(ctx, request, "decline", d)
+}
+
+func (c *Client) decide(ctx context.Context, request, how string, d RequestDecision) (*Request, error) {
+	id, err := segment("request", request)
+	if err != nil {
+		return nil, err
+	}
+	var out Request
+	cl := call{method: http.MethodPost, path: "/v1/requests/" + id + "/" + how, in: d, replay: true, timeout: giveTimeout}
 	if err := c.decode(ctx, cl, &out); err != nil {
 		return nil, err
 	}

@@ -38,16 +38,28 @@ const (
 	wsPong         wsOpcode = 0xa
 )
 
-// The most a single message carries in from the server: a terminal's output comes in its own message, well under this.
+// The most a single message carries in from the server, unless the connection says otherwise (most): a terminal's output comes in
+// its own message, well under this.
 const wsReadMost = 4 << 20
 
 type wsConn struct {
 	conn net.Conn
 	r    *bufio.Reader
 	// one writer at a time: output and pings and the close share the socket
-	wmu sync.Mutex
-	// the HTTP status the handshake answered, when it was not 101 (for the error)
+	wmu    sync.Mutex
 	closed bool
+	// the most one message may carry in, where it is not wsReadMost (a runner's link: a file the API writes there)
+	most int
+	// how long the server may say nothing - not even a ping - before the connection is taken as gone; 0 for no end
+	idle time.Duration
+}
+
+// The most one message may carry in.
+func (c *wsConn) readMost() int {
+	if c.most > 0 {
+		return c.most
+	}
+	return wsReadMost
 }
 
 // wsClosed is returned by readMessage when the server closed the connection.
@@ -82,7 +94,7 @@ func wsDial(ctx context.Context, rawURL string, header http.Header) (*wsConn, *h
 	}
 	conn := raw
 	if secure {
-		tconn := tls.Client(raw, &tls.Config{ServerName: u.Hostname()})
+		tconn := tls.Client(raw, postQuantumTLS(u.Hostname()))
 		if err := tconn.HandshakeContext(ctx); err != nil {
 			raw.Close()
 			return nil, nil, err
@@ -226,8 +238,8 @@ func (c *wsConn) readMessage() (wsOpcode, []byte, error) {
 			}
 			have, messageOp, message = true, op, payload
 		}
-		if len(message) > wsReadMost {
-			return 0, nil, errors.New("a message larger than any the terminal sends")
+		if len(message) > c.readMost() {
+			return 0, nil, errors.New("a message larger than this connection takes")
 		}
 		if fin && (op == wsText || op == wsBinary || op == wsContinuation) {
 			return messageOp, message, nil
@@ -237,6 +249,9 @@ func (c *wsConn) readMessage() (wsOpcode, []byte, error) {
 
 // readFrame reads one frame: its FIN bit, opcode and payload. A server's frames are never masked.
 func (c *wsConn) readFrame() (fin bool, op wsOpcode, payload []byte, err error) {
+	if c.idle > 0 {
+		_ = c.conn.SetReadDeadline(time.Now().Add(c.idle))
+	}
 	var head [2]byte
 	if _, err = io.ReadFull(c.r, head[:]); err != nil {
 		return
@@ -258,8 +273,8 @@ func (c *wsConn) readFrame() (fin bool, op wsOpcode, payload []byte, err error) 
 			return
 		}
 		n := binary.BigEndian.Uint64(ext[:])
-		if n > wsReadMost {
-			err = errors.New("a frame larger than any the terminal sends")
+		if n > uint64(c.readMost()) {
+			err = errors.New("a frame larger than this connection takes")
 			return
 		}
 		length = int(n)

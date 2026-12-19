@@ -135,7 +135,7 @@ func TestMachinesList(t *testing.T) {
 	if strings.Index(rows[1], "paused") != col || strings.Index(rows[2], "running") != col {
 		t.Fatalf("columns are aligned:\n%s", r.stdout)
 	}
-	if !strings.Contains(rows[2], "2 CPU, 4 GB") || !strings.Contains(rows[2], "Helsinki, FI") || !strings.HasSuffix(rows[2], "5m") {
+	if !strings.Contains(rows[2], "CPU 2X · 4 GB") || !strings.Contains(rows[2], "Helsinki, FI") || !strings.HasSuffix(rows[2], "5m") {
 		t.Fatalf("row %q", rows[2])
 	}
 
@@ -224,11 +224,36 @@ func TestExecPrintsTheOutputAsItCameAndExitsWithItsCode(t *testing.T) {
 		t.Fatalf("stdout %q, asked %+v", r.stdout, asked)
 	}
 	h.wm("", "exec", "web", "uname", "-a").must(t, 0)
-	if strings.Join(asked.Command, " ") != "uname -a" {
-		t.Fatalf("without --, the words after the machine are the command: %+v", asked)
+	if strings.Join(asked.Command, " ") != "uname -a" || asked.User != "" {
+		t.Fatalf("without --, the words after the machine are the command, as the machine runs its commands: %+v", asked)
+	}
+	// --root=false asks for the machine's user, as on a machine made with --root
+	h.wm("", "sh", "--root=false", "web", "whoami").must(t, 0)
+	if asked.User != "user" || asked.Shell != "whoami" {
+		t.Fatalf("asked %+v", asked)
 	}
 	h.api.Exec = func(string, api.ExecRequest) api.ExecResult { return api.ExecResult{ExitCode: 300} }
 	h.wm("", "exec", "web", "--", "x").must(t, 255)
+}
+
+// wm machines create --root asks for a machine that runs its commands and terminals as root, and its view says so; without
+// it nothing of the kind is asked, and nothing said.
+func TestAMachineMadeWithRootSaysSo(t *testing.T) {
+	h := newHarness(t)
+	h.wm("", "machines", "create", "--name", "admin", "--root").must(t, 0)
+	if req, _ := h.api.Last("POST", "/v1/machines"); !strings.Contains(string(req.Body), `"root":true`) {
+		t.Fatalf("sent %s", req.Body)
+	}
+	if g := h.wm("", "machines", "get", "admin").must(t, 0); !strings.Contains(g.stdout, "root, unless a command asks for its user") {
+		t.Fatalf("its view:\n%s", g.stdout)
+	}
+	h.wm("", "machines", "create", "--name", "plain").must(t, 0)
+	if req, _ := h.api.Last("POST", "/v1/machines"); strings.Contains(string(req.Body), "root") {
+		t.Fatalf("sent %s", req.Body)
+	}
+	if g := h.wm("", "machines", "get", "plain").must(t, 0); strings.Contains(g.stdout, "runs as") {
+		t.Fatalf("its view:\n%s", g.stdout)
+	}
 }
 
 func TestExecAsJSON(t *testing.T) {
@@ -319,7 +344,7 @@ func TestCopyToAndFromAMachine(t *testing.T) {
 	}
 
 	missing := filepath.Join(dir, "missing.txt")
-	if r := h.wm("", "cp", "web:home/none.txt", missing).must(t, 1); !strings.Contains(r.stderr, "no such file in the machine") {
+	if r := h.wm("", "cp", "web:home/none.txt", missing).must(t, 1); !strings.Contains(r.stderr, "no such file: home/none.txt") {
 		t.Fatalf("stderr %q", r.stderr)
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
@@ -408,9 +433,9 @@ func TestCreateWaitsForAMachineThatIsStillStarting(t *testing.T) {
 // A machine that never comes up is said at once, with why - never waited on to the end - and `get` shows why.
 func TestCreateSaysAtOnceWhenAMachineNeverCameUp(t *testing.T) {
 	h := newHarness(t)
-	h.api.Slow, h.api.Fail = true, "no GPU came free in 15 minutes; nothing is charged for it"
+	h.api.Slow, h.api.Fail = true, "it did not start in 15 minutes; nothing is charged for it"
 	r := h.wm("", "machines", "create", "--name", "big", "--timeout", "1m")
-	if r.code == 0 || !strings.Contains(r.stderr, "the machine failed: no GPU came free in 15 minutes; nothing is charged for it") {
+	if r.code == 0 || !strings.Contains(r.stderr, "the machine failed: it did not start in 15 minutes; nothing is charged for it") {
 		t.Fatalf("code %d, stderr %q", r.code, r.stderr)
 	}
 	if rows := lines(r.stdout); len(rows) != 2 || !strings.Contains(rows[1], "failed") {
@@ -418,7 +443,7 @@ func TestCreateSaysAtOnceWhenAMachineNeverCameUp(t *testing.T) {
 	}
 	id := strings.Fields(lines(r.stdout)[1])[0]
 	got := h.wm("", "machines", "get", id).must(t, 0)
-	if !strings.Contains(got.stdout, "failed") || !strings.Contains(got.stdout, "no GPU came free in 15 minutes; nothing is charged for it") {
+	if !strings.Contains(got.stdout, "failed") || !strings.Contains(got.stdout, "it did not start in 15 minutes; nothing is charged for it") {
 		t.Fatalf("get shows why:\n%s", got.stdout)
 	}
 	// and the machines that failed are listed by their state
@@ -478,10 +503,10 @@ func TestAMachineIsMadeAtTheSizeAskedFor(t *testing.T) {
 	if body["cpus"] != 8.0 {
 		t.Fatalf("body %v", body)
 	}
-	if !strings.Contains(r.stdout, "8 CPU, 16 GB") {
+	if !strings.Contains(r.stdout, "CPU 8X · 16 GB") {
 		t.Fatalf("output:\n%s", r.stdout)
 	}
-	if r = h.wm("", "machines", "get", "big").must(t, 0); !strings.Contains(r.stdout, "8 CPU, 16 GB memory") {
+	if r = h.wm("", "machines", "get", "big").must(t, 0); !strings.Contains(r.stdout, "CPU 8X · 16 GB") {
 		t.Fatalf("detail:\n%s", r.stdout)
 	}
 	h.wm("", "machines", "create", "--name", "small").must(t, 0)
@@ -490,19 +515,28 @@ func TestAMachineIsMadeAtTheSizeAskedFor(t *testing.T) {
 		t.Fatalf("said what was not asked: %s", req.Body)
 	}
 	before := len(h.api.Requests())
-	for _, args := range [][]string{{"--cpus", "3"}, {"--cpus", "32"}, {"--cpus", "4", "--gpu", "gpu-h100"}} {
+	for _, args := range [][]string{{"--cpus", "3"}, {"--cpus", "32"}} {
 		if r := h.wm("", append([]string{"machines", "create"}, args...)...).must(t, 2); !strings.Contains(r.stderr, "--cpus") {
 			t.Fatalf("%v: %q", args, r.stderr)
 		}
 	}
 	// 16 is not offered yet, and is said so in the API's own words
-	if r := h.wm("", "machines", "create", "--cpus", "16").must(t, 2); !strings.Contains(r.stderr, "16 CPUs are not offered yet: choose 2, 4 or 8") {
+	if r := h.wm("", "machines", "create", "--cpus", "16").must(t, 2); !strings.Contains(r.stderr, "CPU 16X is not offered yet: choose CPU 1X, 2X, 4X or 8X") {
 		t.Fatalf("16 CPUs: %q", r.stderr)
 	}
 	if len(h.api.Requests()) != before {
 		t.Fatalf("a size refused was asked of the API")
 	}
-	if r := h.wm("", "machines", "create", "-h").must(t, 0); !strings.Contains(strings.Join(strings.Fields(r.stdout), " "), "its CPUs: 2, 4 or 8") {
+	// a size by its ID, in place of --cpus: sent as it is said, never both
+	h.wm("", "machines", "create", "--name", "lite", "--size", "standard-8x-2gb").must(t, 0)
+	req, _ = h.api.Last(http.MethodPost, "/v1/machines")
+	if !strings.Contains(string(req.Body), `"size":"standard-8x-2gb"`) || strings.Contains(string(req.Body), "cpus") {
+		t.Fatalf("a size by its ID: %s", req.Body)
+	}
+	if r := h.wm("", "machines", "create", "--size", "standard-8x-2gb", "--cpus", "2").must(t, 2); !strings.Contains(r.stderr, "say --size or --cpus, not both") {
+		t.Fatalf("both: %q", r.stderr)
+	}
+	if r := h.wm("", "machines", "create", "-h").must(t, 0); !strings.Contains(strings.Join(strings.Fields(r.stdout), " "), "its CPU size, Ultra: 1 for CPU 1X, 2, 4 or 8") {
 		t.Fatalf("help:\n%s", r.stdout)
 	}
 }
@@ -639,7 +673,7 @@ func TestBackupsAndForksFromThem(t *testing.T) {
 	}
 	// from its newest, at the original's size
 	r = h.wm("", "machines", "fork", "web", "--backup", "latest", "--name", "web-new").must(t, 0)
-	if rows := lines(r.stdout); len(rows) != 2 || !strings.Contains(rows[1], "web-new") || !strings.Contains(rows[1], "2 CPU, 4 GB") {
+	if rows := lines(r.stdout); len(rows) != 2 || !strings.Contains(rows[1], "web-new") || !strings.Contains(rows[1], "CPU 2X · 4 GB") {
 		t.Fatalf("a fork from the newest backup:\n%s", r.stdout)
 	}
 	if sent, _ := h.api.Last(http.MethodPost, "/v1/machines/"+web.ID+"/fork"); string(sent.Body) != `{"name":"web-new","backup":"latest","wait_s":600}` {
@@ -651,8 +685,8 @@ func TestBackupsAndForksFromThem(t *testing.T) {
 		want string
 	}{
 		{[]string{"machines", "fork", "web", "--cpus", "8"}, "--cpus is only for a fork from a backup (--backup): a fork of the machine as it is now keeps its size"},
-		{[]string{"machines", "fork", "web", "--backup", "latest", "--cpus", "3"}, "--cpus is 2, 4 or 8"},
-		{[]string{"machines", "fork", "web", "--backup", "latest", "--cpus", "16"}, "16 CPUs are not offered yet: choose 2, 4 or 8"},
+		{[]string{"machines", "fork", "web", "--backup", "latest", "--cpus", "3"}, "--cpus is 1, 2, 4 or 8"},
+		{[]string{"machines", "fork", "web", "--backup", "latest", "--cpus", "16"}, "CPU 16X is not offered yet: choose CPU 1X, 2X, 4X or 8X"},
 		{[]string{"machines", "fork", "web", "--backup", "latest", "--for", "meera@example.com"}, "a fork for a teammate is of the machine as it is now"},
 		{[]string{"machines", "backups", "web", "db"}, "too many words: db"},
 	} {
@@ -679,7 +713,7 @@ func TestBackupsAndForksFromThem(t *testing.T) {
 		"machines -h":         "backups [<machine>] list backups, newest first: a machine's, or every one you reach",
 		"machines backup -h":  "Make a new machine from the backup later with wm machines fork <machine> --backup <backup>, at its size or another (--cpus).",
 		"machines backups -h": "Usage: wm machines backups [<machine>]",
-		"machines fork -h":    "--cpus int with --backup: its CPUs, 2, 4 or 8",
+		"machines fork -h":    "--cpus int with --backup: its CPU size, Ultra: 1 for CPU 1X, 2, 4 or 8",
 		"machines rm -h":      "Delete machines, all their files and their backups. This cannot be undone.",
 	} {
 		if r := h.wm("", strings.Fields(args)...).must(t, 0); !strings.Contains(read(r.stdout), want) {
@@ -699,7 +733,7 @@ func TestAMembersForkFromABackupSaysWhichAndItsSize(t *testing.T) {
 	db := strings.TrimSpace(h.wm("", "machines", "backup", "db", "-q").must(t, 0).stdout)
 	r := h.wm("", "machines", "fork", "web", "--backup", "latest", "--cpus", "8").must(t, 0)
 	rows := lines(r.stdout)
-	if len(rows) != 5 || !strings.Contains(rows[1], "Waiting for Ada Lovelace") || rows[2] != "from the backup "+web+", at 8 CPU, 16 GB" ||
+	if len(rows) != 5 || !strings.Contains(rows[1], "Waiting for Ada Lovelace") || rows[2] != "from the backup "+web+", at CPU 8X · 16 GB" ||
 		!strings.HasPrefix(rows[3], "made with a key, it waits for your own OK") || !strings.HasPrefix(rows[4], "the fork waits for the OK of a full manager") {
 		t.Fatalf("a member's fork from a backup:\n%s", r.stdout)
 	}
@@ -878,6 +912,73 @@ func TestKeys(t *testing.T) {
 	}
 }
 
+// keyScopesSent is what the last key made asked to hold.
+func keyScopesSent(t *testing.T, h *harness) []string {
+	t.Helper()
+	req, _ := h.api.Last(http.MethodPost, "/v1/keys")
+	var b struct {
+		Scopes []string `json:"scopes"`
+	}
+	if err := json.Unmarshal(req.Body, &b); err != nil {
+		t.Fatal(err)
+	}
+	return b.Scopes
+}
+
+// --scope agents gives the one key for agents: every product's agent rights - sandboxes, applying them, the machines' lifecycle, the
+// checks, what is live where, Deploy's three and Wheelbase's two - and no scope that reaches inside a machine; each once, beside any
+// other.
+func TestKeysForAgents(t *testing.T) {
+	h := newHarness(t)
+	want := "cloud:sandboxes cloud:sandboxes:apply cloud:machines:lifecycle cloud:ci cloud:cd:read cloud:deployments:read cloud:deployments:write cloud:deployments:exec" +
+		" cloud:databases:read cloud:databases:write"
+	h.wm("", "keys", "create", "agent", "--scope", "agents", "--expires", "30d").must(t, 0)
+	if got := strings.Join(keyScopesSent(t, h), " "); got != want {
+		t.Fatalf("--scope agents gave %q", got)
+	}
+	h.wm("", "keys", "create", "both", "--scope", "agents,deployments", "--scope", "sandboxes", "--scope", "agents").must(t, 0)
+	if got := strings.Join(keyScopesSent(t, h), " "); got != want {
+		t.Fatalf("given twice: %q", got)
+	}
+	for _, s := range agentScopes {
+		if s == api.ScopeAll || s == api.ScopeMachinesRead || s == api.ScopeMachinesWrite || s == api.ScopeMachinesExec {
+			t.Fatalf("the key for agents holds %s", s)
+		}
+	}
+	if r := h.wm("", "keys", "create", "x", "--scope", "agent").must(t, 2); !strings.Contains(r.stderr, "the scopes are agents,") {
+		t.Fatalf("a scope not there: %q", r.stderr)
+	}
+	if r := h.wm("", "help", "keys").must(t, 0); !strings.Contains(r.stdout, "agents is the key for an agent") ||
+		!strings.Contains(r.stdout, "wm keys create agent --scope agents") {
+		t.Fatalf("the help:\n%s", r.stdout)
+	}
+}
+
+// --scope deployments gives Deploy's three scopes and nothing of a machine's; each is given alone too, and each once.
+func TestKeysForDeployments(t *testing.T) {
+	h := newHarness(t)
+	body := func() []string { return keyScopesSent(t, h) }
+	want := "cloud:deployments:read cloud:deployments:write cloud:deployments:exec"
+	h.wm("", "keys", "create", "agent-deploy", "--scope", "deployments", "--expires", "30d").must(t, 0)
+	if got := strings.Join(body(), " "); got != want {
+		t.Fatalf("--scope deployments gave %q", got)
+	}
+	h.wm("", "keys", "create", "both", "--scope", "deployments,deployments:read", "--scope", "deployments").must(t, 0)
+	if got := strings.Join(body(), " "); got != want {
+		t.Fatalf("given twice: %q", got)
+	}
+	h.wm("", "keys", "create", "reads", "--scope", "deployments:read").must(t, 0)
+	if got := strings.Join(body(), " "); got != "cloud:deployments:read" {
+		t.Fatalf("--scope deployments:read gave %q", got)
+	}
+	if r := h.wm("", "keys", "create", "x", "--scope", "deployment").must(t, 2); !strings.Contains(r.stderr, "deployments (or deployments:read") {
+		t.Fatalf("a scope not there: %q", r.stderr)
+	}
+	if r := h.wm("", "help", "keys").must(t, 0); !strings.Contains(r.stdout, "deployments is deployments:read") {
+		t.Fatalf("the help:\n%s", r.stdout)
+	}
+}
+
 func TestProjects(t *testing.T) {
 	h := newHarness(t)
 	r := h.wm("", "projects", "create", "research", "-q").must(t, 0)
@@ -896,7 +997,7 @@ func TestProjects(t *testing.T) {
 	h.wm("", "projects", "rm", h.api.Project()).must(t, 0)
 }
 
-func TestMeUsageGPUsRegions(t *testing.T) {
+func TestMeUsageRegions(t *testing.T) {
 	h := newHarness(t)
 	if r := h.wm("", "me").must(t, 0); !strings.Contains(r.stdout, "can spend:") || !strings.Contains(r.stdout, "$10.50") {
 		t.Fatalf("me:\n%s", r.stdout)
@@ -909,19 +1010,23 @@ func TestMeUsageGPUsRegions(t *testing.T) {
 	if req, _ := h.api.Last(http.MethodGet, "/v1/usage"); req.Query.Get("month") != "2026-09" {
 		t.Fatalf("query %v", req.Query)
 	}
-	if r := h.wm("", "gpus").must(t, 0); !strings.Contains(r.stdout, "H100 80GB") || !strings.Contains(r.stdout, "$2.49/h") {
-		t.Fatalf("gpus:\n%s", r.stdout)
-	}
-	h.api.GPUs.ForSale = false
-	if r := h.wm("", "gpus").must(t, 0); !strings.Contains(r.stderr, "not open to every account yet") {
-		t.Fatalf("stderr %q", r.stderr)
-	}
 	var regions []api.Region
 	if r := h.wm("", "regions", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &regions) != nil || len(regions) != 2 {
 		t.Fatalf("regions %q", r.stdout)
 	}
 	if r := h.wm("", "regions").must(t, 0); !strings.Contains(r.stdout, "mumbai") || !strings.HasPrefix(r.stdout, "ID") {
 		t.Fatalf("regions:\n%s", r.stdout)
+	}
+	// the sizes and their prices: a machine's, and a deployment's by the hour and a month of it
+	if r := h.wm("", "sizes").must(t, 0); !strings.Contains(r.stdout, "ultra-2x-4gb") || !strings.Contains(r.stdout, "$36.50") ||
+		!strings.Contains(r.stdout, "$2.10") || !strings.Contains(r.stdout, "Standard opens later.") || r.stderr != "" {
+		t.Fatalf("sizes:\n%s\n%s", r.stdout, r.stderr)
+	}
+	var sizes api.SizeList
+	if r := h.wm("", "sizes", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &sizes) != nil || len(sizes.Deploy) != 10 ||
+		sizes.Deploy[6].Month != 36.5 || sizes.DeployImages == nil || sizes.DeployImages.Open || sizes.DeployImages.OpensLater == nil ||
+		*sizes.DeployImages.OpensLater != "Opens later" {
+		t.Fatalf("sizes --json %q", r.stdout)
 	}
 }
 
@@ -976,6 +1081,85 @@ func TestCredit(t *testing.T) {
 	}
 }
 
+// wm usage: a deployment's running time under a heading of its own, after the machines' and never as a machine's - its id
+// with -q, its deploy project in --json - and theirs alone where no machine ran.
+func TestUsageSaysADeploymentsRunningTimeAsADeployments(t *testing.T) {
+	h := newHarness(t)
+	h.api.Usage = api.Usage{Currency: api.CurrencyUSD, Total: 1.75, TotalUSD: 1.75,
+		Machines: []api.UsageLine{{Machine: "m_00000000000000000000000007", Name: "box", Project: "prj_1", RunningSeconds: 3725, Amount: 1.25,
+			USD: 1.25}},
+		Deployments: []api.DeploymentUsageLine{{Deployment: "dep_00000000000000000000000008", Name: "shop", Project: "prj_1",
+			DeployProject: api.Ptr("dpj_00000000000000000000000008"), RunningSeconds: 600, Amount: 0.5, USD: 0.5}}}
+	r := h.wm("", "usage").must(t, 0)
+	rows := lines(r.stdout)
+	if len(rows) != 5 || !regexp.MustCompile(`^MACHINE\s+NAME\s+PROJECT\s+RAN\s+COST$`).MatchString(rows[0]) ||
+		!regexp.MustCompile(`^m_0+7\s+box\s+prj_1\s+1h 02m\s+\$1\.25$`).MatchString(rows[1]) ||
+		!regexp.MustCompile(`^DEPLOYMENT\s+NAME\s+PROJECT\s+RAN\s+COST$`).MatchString(rows[2]) ||
+		!regexp.MustCompile(`^dep_0+8\s+shop\s+prj_1\s+10m 00s\s+\$0\.5000$`).MatchString(rows[3]) || !strings.Contains(rows[4], "$1.75") {
+		t.Fatalf("usage:\n%s", r.stdout)
+	}
+	if r := h.wm("", "usage", "-q").must(t, 0); r.stdout != "m_00000000000000000000000007\ndep_00000000000000000000000008\n" {
+		t.Fatalf("quiet %q", r.stdout)
+	}
+	var u api.Usage
+	if r := h.wm("", "usage", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &u) != nil || len(u.Deployments) != 1 ||
+		u.Deployments[0].DeployProject == nil || *u.Deployments[0].DeployProject != "dpj_00000000000000000000000008" {
+		t.Fatalf("json %s", r.stdout)
+	}
+	h.api.Usage.Machines, h.api.Usage.Total, h.api.Usage.TotalUSD = nil, 0.5, 0.5
+	r = h.wm("", "usage").must(t, 0)
+	if rows := lines(r.stdout); len(rows) != 3 || !strings.HasPrefix(rows[0], "DEPLOYMENT ") || !strings.HasPrefix(rows[1], "dep_") ||
+		strings.Contains(r.stdout, "MACHINE") {
+		t.Fatalf("theirs alone:\n%s", r.stdout)
+	}
+	// and none: the table as it always was
+	h.api.Usage.Deployments = nil
+	if r := h.wm("", "usage").must(t, 0); strings.Contains(r.stdout, "DEPLOYMENT") || !strings.HasPrefix(r.stdout, "MACHINE ") {
+		t.Fatalf("none:\n%s", r.stdout)
+	}
+}
+
+// wm credit: a deployment's running time in a column of its own, by its name - a deleted one's too - never as a machine's;
+// the table as it always was where no entry is a deployment's.
+func TestCreditSaysADeploymentsRunningTimeAsADeployments(t *testing.T) {
+	h := newHarness(t)
+	shop, deployment, trainer, machine := "shop", "dep_00000000000000000000000008", "trainer", "m_00000000000000000000000007"
+	at := time.Date(2026, 11, 2, 9, 30, 0, 0, time.UTC)
+	h.api.Credit = api.Credit{Currency: api.CurrencyUSD, Balance: 4.5, BalanceUSD: 4.5, Data: []api.CreditEntry{
+		{ID: "ce_3", Object: "credit_entry", Kind: api.EntryMachineTime, Amount: -0.25, AmountUSD: -0.25, Reason: "Running time",
+			Deployment: &deployment, DeploymentName: &shop, At: at, UpdatedAt: at},
+		{ID: "ce_2", Object: "credit_entry", Kind: api.EntryMachineTime, Amount: -0.125, AmountUSD: -0.125, Reason: "Running time",
+			Machine: &machine, MachineName: &trainer, At: at, UpdatedAt: at},
+		{ID: "ce_1", Object: "credit_entry", Kind: api.EntryWelcome, Amount: 5, AmountUSD: 5, Reason: "Free credit to start with", At: at, UpdatedAt: at},
+	}}
+	r := h.wm("", "credit").must(t, 0)
+	for _, want := range []*regexp.Regexp{
+		regexp.MustCompile(`\nWHEN \(UTC\)\s+WHAT\s+MACHINE\s+DEPLOYMENT\s+AMOUNT\n`),
+		regexp.MustCompile(`\n2026-11-02\s+Running time\s+-\s+shop\s+-\$0\.2500\n`),
+		regexp.MustCompile(`\n2026-11-02\s+Running time\s+trainer\s+-\s+-\$0\.1250\n`),
+		regexp.MustCompile(`\n2026-11-02 09:30\s+Free credit to start with\s+-\s+-\s+\+\$5\.00\n`),
+	} {
+		if !want.MatchString(r.stdout) {
+			t.Fatalf("credit lacks %s:\n%s", want, r.stdout)
+		}
+	}
+	// (named by its id where it has no name)
+	h.api.Credit.Data[0].DeploymentName = nil
+	if r := h.wm("", "credit").must(t, 0); !regexp.MustCompile(`Running time\s+-\s+dep_0+8\s+-\$0\.2500\n`).MatchString(r.stdout) {
+		t.Fatalf("by its id:\n%s", r.stdout)
+	}
+	var w api.Credit
+	if r := h.wm("", "credit", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &w) != nil || len(w.Data) != 3 || w.Data[0].Deployment == nil ||
+		*w.Data[0].Deployment != deployment || w.Data[0].Machine != nil || w.Data[1].Deployment != nil {
+		t.Fatalf("json %s", r.stdout)
+	}
+	h.api.Credit.Data = h.api.Credit.Data[1:]
+	if r := h.wm("", "credit").must(t, 0); strings.Contains(r.stdout, "DEPLOYMENT") ||
+		!regexp.MustCompile(`\nWHEN \(UTC\)\s+WHAT\s+MACHINE\s+AMOUNT\n`).MatchString(r.stdout) {
+		t.Fatalf("none:\n%s", r.stdout)
+	}
+}
+
 // wm credit buy: a checkout for one of the amounts started, and the link to pay it at printed - the link alone with
 // -q, the API's answer with --json. Another amount is refused before the API is asked; where buying credit is not
 // open, the API's words say so. wm credit says how credit is bought once it can be.
@@ -1023,10 +1207,46 @@ func TestCreditBuy(t *testing.T) {
 		len(bought.Checkout.Prices) != 4 || bought.Checkout.CustomData["wheelmachine_purchase"] != bought.ID || bought.Checkout.Environment != "sandbox" {
 		t.Fatalf("json %s", r.stdout)
 	}
-	for _, words := range [][]string{{"credit", "buy"}, {"credit", "buy", "30"}, {"credit", "buy", "ten"}, {"credit", "buy", "10", "25"}} {
+	for _, words := range [][]string{{"credit", "buy"}, {"credit", "buy", "9"}, {"credit", "buy", "25001"}, {"credit", "buy", "10.5"},
+		{"credit", "buy", "ten"}, {"credit", "buy", "10", "25"}} {
 		if r := h.wm("", words...).must(t, 2); r.stderr == "" {
 			t.Fatalf("%v: nothing said", words)
 		}
+	}
+	// any other whole amount from 10 to 25,000 is the API's to take: refused where only the four are bought
+	if r := h.wm("", "credit", "buy", "30").must(t, 1); !strings.Contains(r.stderr, "amount is 10, 25, 50 or 100") {
+		t.Fatalf("30 with the four alone: %q", r.stderr)
+	}
+	// and bought where the other amount is offered: wm credit says so, and the checkout is on its price, so many of it
+	h.api.Credit.Buy.Other = &api.CreditOther{PriceID: "pri_01jb2xq4c6d8e1f3g5h7j9kot0", Min: 10, Max: 25000}
+	if r := h.wm("", "credit").must(t, 0); !strings.Contains(r.stdout, "buy credit:  wm credit buy <10 to 25000>, or on the dashboard's Billing page\n") {
+		t.Fatalf("credit with the other amount:\n%s", r.stdout)
+	}
+	r = h.wm("", "credit", "buy", "1,234").must(t, 0)
+	if !strings.Contains(r.stdout, "amount:  $1234.00\n") || !strings.Contains(r.stdout, "pay at:  "+link+"\n") {
+		t.Fatalf("1,234:\n%s\n%s", r.stdout, r.stderr)
+	}
+	if req, _ := h.api.Last(http.MethodPost, "/v1/credit/purchases"); string(req.Body) != `{"amount":1234}` {
+		t.Fatalf("asked %s", req.Body)
+	}
+	if r := h.wm("", "credit", "buy", "25000", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &bought) != nil || bought.Amount != 25000 ||
+		bought.Checkout.PriceID != "pri_01jb2xq4c6d8e1f3g5h7j9kot0" || bought.Checkout.Quantity != 25000 || bought.Checkout.Other == nil ||
+		bought.Checkout.Other.Max != 25000 {
+		t.Fatalf("25,000 as json: %s", r.stdout)
+	}
+	// a new account's: up to 1,000 for now, and wm credit says when it rises; more is the API's to refuse
+	at := time.Date(2026, 11, 28, 9, 30, 0, 0, time.UTC)
+	h.api.Credit.Buy.Other = &api.CreditOther{PriceID: "pri_01jb2xq4c6d8e1f3g5h7j9kot0", Min: 10, Max: 1000,
+		Raise: &api.CreditRaise{Max: 25000, At: &at, AfterDays: 14}}
+	if r := h.wm("", "credit").must(t, 0); !strings.Contains(r.stdout, "buy credit:  wm credit buy <10 to 1000>, or on the dashboard's Billing page; up to 25000 from 2026-11-28\n") {
+		t.Fatalf("credit of a new account:\n%s", r.stdout)
+	}
+	h.api.Credit.Buy.Other.Raise.At = nil
+	if r := h.wm("", "credit").must(t, 0); !strings.Contains(r.stdout, "; up to 25000 14 days after a purchase is paid\n") {
+		t.Fatalf("credit of an account with no purchase:\n%s", r.stdout)
+	}
+	if r := h.wm("", "credit", "buy", "1001").must(t, 1); !strings.Contains(r.stderr, "amount is a whole number from 10 to 1000") {
+		t.Fatalf("1,001 of a new account's: %q", r.stderr)
 	}
 }
 
@@ -1292,6 +1512,21 @@ func TestFormats(t *testing.T) {
 	if got := cell("a\tb\nc"); got != "a b c" {
 		t.Errorf("cell %q", got)
 	}
+	// what would turn the text after it round, or hide words, as a terminal shows it: each a space; letters joined kept
+	for in, want := range map[string]string{
+		"Fix the cart\u202E;)txt.exe":                "Fix the cart ;)txt.exe",
+		"a\u202Ab\u202Bc\u202Cd\u202De":              "a b c d e",
+		"a\u2066b\u2067c\u2068d\u2069e":              "a b c d e",
+		"a\u200Eb\u200Fc\u061Cd":                     "a b c d",
+		"a\u200Bb\u2060c\uFEFFd\U000E0041e":          "a b c d e",
+		"\u200F":                                     "-",
+		"\u0645\u06cc\u200c\u062e\u0648\u0627\u0645": "\u0645\u06cc\u200c\u062e\u0648\u0627\u0645",
+		"\U0001F469\u200D\U0001F4BB":                 "\U0001F469\u200D\U0001F4BB",
+	} {
+		if got := cell(in); got != want {
+			t.Errorf("cell(%+q) = %+q, want %+q", in, got, want)
+		}
+	}
 	if got := wrap("one two three four", 9); got != "one two\nthree\nfour" {
 		t.Errorf("wrap %q", got)
 	}
@@ -1449,7 +1684,7 @@ func TestMeSaysTheOrganisationThePersonTheirRoleTeamsAndLimits(t *testing.T) {
 		"person:        Ada Lovelace (acc_0000000000000000000000ada1)\n",
 		"role:          member\n",
 		"teams:         prj_00000000000000000000000001, prj_00000000000000000000000002\n",
-		"limits:        at most 5 machines, at most 16 CPUs at once, at most $200.00 a month; GPU machines: no\n",
+		"limits:        at most 5 machines, at most CPU 16X at once, at most $200.00 a month\n",
 		"can spend:     yes\n",
 	} {
 		if !strings.Contains(r.stdout, want) {
@@ -1461,7 +1696,7 @@ func TestMeSaysTheOrganisationThePersonTheirRoleTeamsAndLimits(t *testing.T) {
 	}
 	var me api.Me
 	if r := h.wm("", "me", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &me) != nil || !me.InOrg() || me.Person.Name != "Ada Lovelace" ||
-		me.Role != api.RoleMember || len(me.Teams) != 2 || *me.Limits.MaxMachines != 5 || me.Limits.GPUs {
+		me.Role != api.RoleMember || len(me.Teams) != 2 || *me.Limits.MaxMachines != 5 {
 		t.Fatalf("json %s", r.stdout)
 	}
 
@@ -1470,10 +1705,10 @@ func TestMeSaysTheOrganisationThePersonTheirRoleTeamsAndLimits(t *testing.T) {
 	if r := h.wm("", "me").must(t, 0); !strings.Contains(r.stdout, "teams:         none yet: an owner or admin puts people in teams\n") {
 		t.Fatalf("no team:\n%s", r.stdout)
 	}
-	org.Role, org.Teams, org.Limits = api.RoleOwner, nil, api.PersonLimits{GPUs: true}
+	org.Role, org.Teams, org.Limits = api.RoleOwner, nil, api.PersonLimits{}
 	r = h.wm("", "me").must(t, 0)
 	if !strings.Contains(r.stdout, "teams:         every project (the role is not limited to teams)\n") ||
-		!strings.Contains(r.stdout, "limits:        no limit of their own; GPU machines: yes\n") {
+		!strings.Contains(r.stdout, "limits:        no limit of their own\n") {
 		t.Fatalf("an owner:\n%s", r.stdout)
 	}
 	if strings.Contains(r.stdout, "manages:") {
@@ -1915,7 +2150,7 @@ func TestForksForOthersHandOffsAndRequests(t *testing.T) {
 		t.Fatalf("a team's rules, as JSON: %s", r.stdout)
 	}
 	spent, opened := 12.5, 1
-	h.api.SetRules(api.TeamRules{Object: "team_rules", Project: rules.Project, HandOffs: "free", Forks: "ask", GPUs: true, OpenInternet: true,
+	h.api.SetRules(api.TeamRules{Object: "team_rules", Project: rules.Project, HandOffs: "free", Forks: "ask", OpenInternet: true,
 		Models: "any", SpentUSD: &spent, OpenMachines: &opened})
 	if r := h.wm("", "projects", "rules", "Default").must(t, 0); !strings.Contains(r.stdout, "SPENT") || !strings.Contains(r.stdout, "$12.50") {
 		t.Fatalf("a team's rules, to its manager:\n%s", r.stdout)
@@ -1991,7 +2226,7 @@ func TestAMembersForkWaitsForAFullManager(t *testing.T) {
 	if r := h.wm("", "machines", "fork", "-h").must(t, 0); !strings.Contains(read(r.stdout), "a member's fork waits for the OK of a full manager") {
 		t.Fatalf("the fork's help:\n%s", r.stdout)
 	}
-	if r := h.wm("", "projects", "rules", "-h").must(t, 0); !strings.Contains(read(r.stdout), "forks Ask") || strings.Contains(read(r.stdout), "Free, Ask or Off, GPUs") {
+	if r := h.wm("", "projects", "rules", "-h").must(t, 0); !strings.Contains(read(r.stdout), "forks Ask") {
 		t.Fatalf("the rules' help:\n%s", r.stdout)
 	}
 }
@@ -2182,7 +2417,24 @@ func TestCode(t *testing.T) {
 			t.Fatalf("code: no %q in\n%s", want, r.stdout)
 		}
 	}
-	for _, args := range [][]string{{"code", "grant", "prj_d", "code_1", "acme/api", "admin"}, {"code", "connect", "bitbucket"}, {"code", "revoke", "prj_d"}} {
+	for _, args := range [][]string{{"code", "grant", "prj_d", "code_1", "acme/api", "admin"}, {"code", "connect", "bitbucket", "now"}, {"code", "revoke", "prj_d"}} {
 		h.wm("", args...).must(t, 2)
+	}
+	// Bitbucket is connected in the dashboard, signed in, in one approval: until it opens, said so plainly
+	if r := h.wm("", "code", "connect", "bitbucket").must(t, 1); !strings.Contains(r.stderr, "Bitbucket") || !strings.Contains(r.stderr, "opens later") {
+		t.Fatalf("connect bitbucket while it opens later:\n%s", r.stderr)
+	}
+}
+
+// wm machines restore brings back a machine an agent deleted: it comes back archived, and a start runs it again.
+func TestMachinesRestoreBringsBackWhatAnAgentDeleted(t *testing.T) {
+	h := newHarness(t)
+	box := h.api.AddMachine("box", api.StateRunning)
+	r := h.wm("", "machines", "restore", box.ID).must(t, 0)
+	if !strings.Contains(r.stdout, "archived") {
+		t.Fatalf("restore: %s", r.stdout)
+	}
+	if sent, _ := h.api.Last(http.MethodPost, "/v1/machines/"+box.ID+"/restore"); sent.Path == "" {
+		t.Fatal("restore was not sent")
 	}
 }

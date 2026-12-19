@@ -6,15 +6,18 @@ Usage: wm <command> [arguments] [flags]
 
 Machines:
   machines   list, make, pause, fork and delete machines (wm machines -h)
+  sandbox    a fork of a machine for an agent to work in: see what changed in it, and apply it (wm sandbox -h)
+  run        run a command in a sandbox of a machine, then apply what it changed: wm run <machine> --sandbox -- <command>
   exec       run a command in a machine: wm exec <machine> -- <command> [args...]
   sh         run a shell line in a machine: wm sh <machine> '<shell line>'
   ssh        open an interactive shell in a machine: wm ssh <machine>
   ssh-config print a ~/.ssh/config block for scp, sftp and your own ssh: wm ssh-config <machine>
-  cp         copy a file to or from a machine: wm cp <file> <machine>:work/<path>
+  cp         copy a file or a folder to or from a machine: wm cp [-r] <file> <machine>:work/<path>
+  job        long commands left to run in a machine: start, follow, stop (wm job -h)
   top        a machine's latest numbers: CPUs, memory, disk and network
   metrics    what a machine used, step by step: wm metrics <machine> --since 6h --step 5m
   ports      open a machine's ports at web addresses of their own (wm ports -h)
-  apps       turn a machine's apps on and off, and open the web ones (wm apps -h)
+  apps       turn a machine's apps on and off, set the apps new machines come with, and open the web ones (wm apps -h)
   secrets    set, list and delete the secrets machines get as environment variables (wm secrets -h)
   models     the models your AI keys can use, and the one each agent starts on (wm models -h)
 
@@ -26,17 +29,18 @@ Account:
   credit     the account's credit and its latest entries; wm credit buy buys more,
              wm credit currency says its currency and changes it until your first purchase, or until we change it for you
   limits     this month's limits, and how close the account is to each (wm limits -h)
-  code       the GitHub and GitLab repositories your teams' machines may read and push to (wm code -h)
+  code       the GitHub, GitLab and Bitbucket the account connects, and its teams' repositories (wm code -h)
   folders    the files your teams share, and your own: list, get, put, rm, mv (wm folders -h)
   projects   list, make, rename and delete projects, and read a team's rules (wm projects -h)
-  requests   forks and hand-offs: those asked, waiting and done (wm requests -h)
+  requests   forks, hand-offs and agents' calls on Deploy: those asked, waiting and done (wm requests -h)
   keys       list, make and revoke API keys (wm keys -h)
   orgs       the organisations you are in, and your role in each
   audit      what was done in the account, by whom and from where; or all of it as a file
+  notices    notices for your account, newest first (wm notices -h)
 
 Catalogue:
-  gpus       GPUs on offer, where they are and what an hour costs
   regions    places you can ask a machine to run in
+  sizes      the sizes a machine and a deployment come in, and their prices
 
 Flags:
   --json        print JSON
@@ -88,6 +92,30 @@ const machinesHelp = `Usage: wm machines <command> [arguments] [flags]
 Run wm machines <command> -h for its flags.
 `
 
+const sandboxHelp = `Usage: wm sandbox <command> [arguments] [flags]
+
+  new <machine>               make a sandbox of a machine: a fork of it for an agent to work in,
+                              without its secrets unless --secrets
+  ls <machine>                list a machine's sandboxes, newest first
+  get <sandbox>               show one sandbox
+  changes <sandbox>           what changed in it: each repository's files and new commits, then the lines
+  apply <sandbox>             copy its changes into the machine, and delete the sandbox; a conflict writes
+                              nothing until you choose what it comes to (--choose, --on-conflict)
+  save <sandbox>              save it as it is now, memory and all, to rewind it to later
+  saves <sandbox>             list its saves, oldest first
+  rewind <sandbox> <save>     rewind it to one of its saves; it is saved first, so a rewind can be undone
+  rm <sandbox>...             delete sandboxes, their changes and their saves
+  keep <sandbox>...           give sandboxes another 24 hours
+  log <sandbox>               what the agent did in it: its last 200 commands and files
+
+A sandbox is named by its id (m_...) or its name. It is a machine of its own: wm exec, wm sh,
+wm cp and wm ssh work in it. wm run <machine> --sandbox -- <command> makes one, runs the command
+in it and offers to apply what it changed.
+A sandbox nothing is done in for 24 hours is deleted; in the last hour before, wm sandbox get says
+when, and wm sandbox keep gives it 24 hours more.
+Run wm sandbox <command> -h for its flags.
+`
+
 const portsHelp = `Usage: wm ports <command> [arguments] [flags]
 
   ls <machine>                list its open ports and their addresses, lowest first
@@ -108,12 +136,20 @@ const appsHelp = `Usage: wm apps <command> [arguments] [flags]
   off <machine> <app>         turn an app off
   show <machine> <app>        open an app on the machine's own screen, signed in
   open <machine> <app>        print a fresh link into a web app that is on; --browser opens it
+  new                         list the apps your new machines come with, and which AI apps are added to them
+  new on|off <app>            add an AI app or Ollama to the machines you make from now on, or stop
+  allowed <machine>           list the keys and connected agents that may add and remove its AI apps
+  allow <machine> <id>        let a key (key_...) or a connected agent (ags_...) add and remove them
+  disallow <machine> <id>     take that away
+  changes <machine>           list the AI apps agents added and removed there, and which can be undone
+  undo <machine> <change>     undo an agent's change, within 24 hours
 
 A web app (a desktop, a code editor, an agent's own page) is reached at the machine's private
 address for its port, which only your keys and the browsers you send a link to can reach. A
 service is reached from inside the machine, and a terminal agent by typing its command in the
 machine's terminal. An agent started before your AI keys changed says so: turn it off and on
-again to start it with them, in a new session.
+again to start it with them, in a new session. An AI app is added to the machine as it is
+turned on, and taken out as it is turned off; its own settings stay.
 Run wm apps <command> -h for its flags.
 `
 
@@ -146,7 +182,7 @@ const projectsHelp = `Usage: wm projects <command> [arguments] [flags]
   create <name>               make a project
   rename <project> <name>     give a project another name
   rm <project>...             delete empty projects
-  rules <project>             a team's rules: hand-offs, forks, GPUs, open internet, its budget, its largest
+  rules <project>             a team's rules: hand-offs, forks, open internet, its budget, its largest
                               machine, longest idle and public ports
 
 A project is named by its id (prj_...) or its name.
@@ -155,13 +191,29 @@ A project is named by its id (prj_...) or its name.
 const requestsHelp = `Usage: wm requests [command] [arguments] [flags]
 
   (none), ls [--all]          the requests still open - or every one - newest first
+  ls --deploy [--all]         agents' calls on Deploy waiting for approval - or decided too
   ask fork|hand-off --of <person>
                               ask a teammate for a fork, or a hand-off, of one of their machines
   take-back <request>         withdraw a request you asked, while it waits
+  approve <request>           approve a request; --why says why
+  decline <request>           decline a request; --why says why
 
 A fork, a hand-off or an ask made with wm's key waits first for your own OK in the dashboard.
 Then whoever the team's rules name decides: for a member's fork, a full manager of the team, an
 owner or an admin. Decide at https://app.wheelmachine.ai/requests.
+
+An agent's call on Deploy that your rules make ask first (wm deployments rules) waits for a
+person who could make it themselves, and runs out in a day. Approve and decline are done signed
+in to the dashboard: with a key the API says no.
+`
+
+const noticesHelp = `Usage: wm notices [command] [arguments] [flags]
+
+  (none), ls [--unread]       notices for your account, newest first
+  read <notice>               mark one read, for you alone
+
+In an organisation its owners, admins and billing see all of its notices, and everyone else
+those about what they hold.
 `
 
 const keysHelp = `Usage: wm keys <command> [arguments] [flags]
@@ -170,8 +222,15 @@ const keysHelp = `Usage: wm keys <command> [arguments] [flags]
   create <name> --scope ...   make a key; its secret is shown this once
   revoke <key>...             stop keys working, everywhere
 
-Scopes: machines:read, machines:write, machines:exec, gpus, projects:write, keys:write,
-secrets:write, folders:read, folders:write, or all.
+Scopes: agents, machines:read, machines:write, machines:exec, deployments, projects:write,
+keys:write, secrets:write, folders:read, folders:write, or all.
+
+agents is the key for an agent: it works in sandboxes of your machines, runs your checks, and
+deploys and runs your apps, and never reaches inside a machine
+(wm keys create agent --scope agents --expires 30d).
+
+deployments is deployments:read, deployments:write and deployments:exec: a key that deploys and
+runs your apps and reaches no machine.
 `
 
 const secretsHelp = `Usage: wm secrets <command> [arguments] [flags]

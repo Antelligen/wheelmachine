@@ -28,7 +28,7 @@ https://docs.wheelmachine.ai, and keeps a copy of them in this computer's cache 
 
 Tools: search_docs, list_machines, create_machine, get_machine, run_command, read_file, write_file,
 pause_machine, start_machine, stop_machine, fork_machine, backup_machine, list_backups,
-delete_machine, list_gpus, list_regions, list_secrets, give_secrets, set_network, list_apps,
+delete_machine, list_regions, list_sizes, list_secrets, give_secrets, set_network, list_apps, list_new_machine_apps, set_new_machine_app,
 turn_app_on, turn_app_off, show_app, open_app, take_screenshot, use_screen, list_repositories,
 open_pull_request, whoami.
 `
@@ -53,11 +53,20 @@ func main() {
 	defer stop()
 	logger := log.New(os.Stderr, "wm-mcp: ", log.LstdFlags)
 	s := newServer(logger, func() (*api.Client, error) {
-		return api.NewFromEnv(os.Getenv, api.WithUserAgent("wm-mcp/"+api.Version))
+		return api.NewFromEnv(os.Getenv, clientOptions()...)
 	})
+	// (CI's tools listed where CI is open to its key, as the API says once: tools_ci.go)
+	s.askCI(ctx)
 	logger.Printf("%s ready: MCP %s, and %s after initialize", api.Version, latestVersion, strings.Join(handshakeVersions, ", "))
 	if err := s.serve(ctx, os.Stdin, os.Stdout); err != nil {
 		logger.Printf("stopped: %v", err)
 		os.Exit(1)
 	}
+}
+
+// What every client of this server's is made with: its name in the User-Agent, and each of its calls marked as an agent's
+// (api.WithAgentMark), so that the API holds it to its person's rules for agents on Deploy - a delete, a limit raised, waiting for
+// their OK - as it holds the hosted server's. A mark only adds rules to a call; wm's own calls carry none.
+func clientOptions() []api.Option {
+	return []api.Option{api.WithUserAgent("wm-mcp/" + api.Version), api.WithAgentMark("wm-mcp")}
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -76,7 +77,7 @@ func (c *Client) FindMachine(ctx context.Context, idOrName string) (string, erro
 	if IsMachineID(idOrName) {
 		return idOrName, nil
 	}
-	return find("machine", idOrName, func(yield func(string, string) bool) error {
+	id, err := find("machine", idOrName, func(yield func(string, string) bool) error {
 		for m, err := range c.AllMachines(ctx, ListMachinesParams{Limit: 200}) {
 			if err != nil {
 				return err
@@ -87,6 +88,14 @@ func (c *Client) FindMachine(ctx context.Context, idOrName string) (string, erro
 		}
 		return nil
 	})
+	// a name not found where the key works: that workspace named, since a machine of another needs a key made there
+	var e *Error
+	if errors.As(err, &e) && e.Status == 404 {
+		if me, merr := c.Me(ctx); merr == nil && me.Account.Name != "" {
+			e.Detail += " in " + me.Account.Name + "; a machine of another workspace needs a key, or a sign-in, made there"
+		}
+	}
+	return id, err
 }
 
 // FindProject gives the id of the project named by idOrName: an id as it is, else the one project of that name.
@@ -131,15 +140,24 @@ func find(what, name string, each func(yield func(id, name string) bool) error) 
 	if strings.TrimSpace(name) == "" {
 		return "", &Error{Code: CodeInvalidRequest, Detail: "say which " + what + ": its id or its name"}
 	}
-	var found []string
+	// the name as it is written first; else the same name in another case, or with spaces around it, as the API takes a team's name
+	var exact, folded []string
+	want := strings.TrimSpace(name)
 	err := each(func(id, n string) bool {
-		if n == name {
-			found = append(found, id)
+		switch {
+		case n == name:
+			exact = append(exact, id)
+		case strings.EqualFold(strings.TrimSpace(n), want):
+			folded = append(folded, id)
 		}
-		return len(found) < 2
+		return len(exact) < 2
 	})
 	if err != nil {
 		return "", err
+	}
+	found := exact
+	if len(found) == 0 {
+		found = folded
 	}
 	switch len(found) {
 	case 0:

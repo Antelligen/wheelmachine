@@ -181,7 +181,45 @@ func TestAFolderSaysHowItBuildsByTheFilesAtItsTop(t *testing.T) {
 	}
 }
 
-func TestAFoldersNameIsOneAMachineCanTake(t *testing.T) {
+// An app of one file: its program's words go, for the port it names, and Bun's or Deno's names say whose it is.
+func TestAFolderOfOneProgramTellsItsWordsAndBunsOrDenosNames(t *testing.T) {
+	dir := writeTree(t, map[string]string{"server.ts": `Bun.serve({port: 8080, fetch() { return new Response("hi") }})`, "bunfig.toml": "x",
+		"notes.ts": "not read"})
+	ask := FolderDetect(dir, FolderOptions{})
+	if len(ask.Files) != 2 {
+		t.Fatalf("%+v", ask.Files)
+	}
+	if text := ask.Files["server.ts"]; text == nil || !strings.Contains(*text, "port: 8080") {
+		t.Fatalf("server.ts: %v", text)
+	}
+	if text, there := ask.Files["bunfig.toml"]; !there || text != nil {
+		t.Fatalf("bunfig.toml: %v %v", text, there)
+	}
+}
+
+// However many of the files whose contents are read a folder has, and whatever JSON makes of them, what is told stays within
+// what the API takes of the call: those first in order keep their words while they fit, and every file is named.
+func TestAFoldersFilesTellNoMoreThanTheCallTakes(t *testing.T) {
+	tree := map[string]string{}
+	for name := range deployDetectRead {
+		// (each '<' six bytes as JSON writes it)
+		tree[name] = strings.Repeat("<", deployDetectMost-1)
+	}
+	ask := FolderDetect(writeTree(t, tree), FolderOptions{})
+	if len(ask.Files) != len(deployDetectRead) {
+		t.Fatalf("named %d of %d", len(ask.Files), len(deployDetectRead))
+	}
+	raw, err := json.Marshal(ask)
+	if err != nil || len(raw) > 1<<20 {
+		t.Fatalf("the call: %d bytes (%v)", len(raw), err)
+	}
+	if ask.Files["package.json"] == nil || ask.Files["app.mjs"] != nil {
+		t.Fatalf("package.json's words told: %v; app.mjs's, last: %v", ask.Files["package.json"] != nil, ask.Files["app.mjs"] != nil)
+	}
+	t.Logf("the call: %d bytes", len(raw))
+}
+
+func TestAFoldersNameIsOneADeploymentCanTake(t *testing.T) {
 	for dir, want := range map[string]string{"/x/My Shop!": "my-shop", "/x/shop": "shop", "/x/---": "", "/x/" + strings.Repeat("a", 50): strings.Repeat("a", 40)} {
 		if got := FolderName(dir); got != want {
 			t.Fatalf("%s: %q", dir, got)

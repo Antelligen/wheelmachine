@@ -1,14 +1,17 @@
 package main
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +27,15 @@ type session struct {
 	lines chan []byte
 }
 
-func start(t *testing.T, connect func() (*api.Client, error)) *session {
+// (before, where given, is done with the server before it serves, as main does what it does there: tools_ci_test.go)
+func start(t *testing.T, connect func() (*api.Client, error), before ...func(*server)) *session {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	srv := newServer(log.New(io.Discard, "", 0), connect)
+	for _, b := range before {
+		b(srv)
+	}
 	s := &session{t: t, in: inW, lines: make(chan []byte, 64)}
 	done := make(chan error, 1)
 	go func() {
@@ -65,8 +72,9 @@ func start(t *testing.T, connect func() (*api.Client, error)) *session {
 
 func connectTo(f *fakeapi.Server) func() (*api.Client, error) {
 	return func() (*api.Client, error) {
-		return api.New(api.WithBaseURL(f.URL), api.WithKey(f.Key),
-			api.WithRetryPolicy(api.RetryPolicy{MaxAttempts: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}))
+		// (as main makes its client: each call marked as an agent's)
+		return api.New(append([]api.Option{api.WithBaseURL(f.URL), api.WithKey(f.Key),
+			api.WithRetryPolicy(api.RetryPolicy{MaxAttempts: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond})}, clientOptions()...)...)
 	}
 }
 
@@ -221,11 +229,14 @@ func TestToolsList(t *testing.T) {
 			}
 		}
 		switch tl["name"] {
-		case "delete_machine", "stop_machine", "write_file", "run_command", "use_screen":
+		case "delete_machine", "stop_machine", "write_file", "run_command", "use_screen", "copy_environment", "delete_environment", "delete_disk",
+			"delete_domain", "delete_tcp_port", "delete_variable", "upload_link", "start_job", "stop_job", "apply_sandbox", "delete_sandbox", "run_code":
 			if ann["destructiveHint"] != true || ann["readOnlyHint"] != false {
 				t.Fatalf("%s is destructive: %v", tl["name"], ann)
 			}
-		case "get_machine", "list_machines", "list_backups", "read_file", "list_gpus", "list_regions", "list_secrets", "list_apps", "list_repositories", "whoami":
+		case "get_machine", "list_machines", "list_backups", "read_file", "list_regions", "list_sizes", "list_secrets", "list_apps", "list_new_machine_apps", "list_repositories", "whoami",
+			"get_rules", "list_workspaces", "list_domains", "list_tcp_ports", "list_variables", "get_disk", "list_environments", "get_environment", "search_templates",
+			"describe_template", "get_deployment_diagnosis", "download_link", "get_job", "list_sandboxes", "sandbox_changes", "list_sandbox_saves", "search_api", "get_code_run", "list_code_runs":
 			if ann["readOnlyHint"] != true {
 				t.Fatalf("%s only reads: %v", tl["name"], ann)
 			}
@@ -242,7 +253,7 @@ func TestToolsList(t *testing.T) {
 			if ann["readOnlyHint"] != false || ann["destructiveHint"] != false {
 				t.Fatalf("%s does more than read: %v", tl["name"], ann)
 			}
-		case "create_machine", "fork_machine", "backup_machine", "turn_app_on", "open_app", "open_pull_request":
+		case "create_machine", "fork_machine", "backup_machine", "turn_app_on", "open_app", "open_pull_request", "create_sandbox", "save_sandbox":
 			if ann["readOnlyHint"] != false || ann["destructiveHint"] != false || ann["idempotentHint"] != false {
 				t.Fatalf("%s makes something new each call: %v", tl["name"], ann)
 			}
@@ -259,15 +270,30 @@ func TestToolsList(t *testing.T) {
 				t.Fatalf("fork_machine: %v", tl)
 			}
 		case "delete_machine":
-			if !strings.Contains(tl["description"].(string), "all its files and its backups") {
+			if d := tl["description"].(string); !strings.Contains(d, "kept for 24 hours") || !strings.Contains(d, "you cannot restore it") || !strings.Contains(d, "deleted for good, with its files and backups") {
 				t.Fatalf("delete_machine says what goes with the machine: %v", tl["description"])
 			}
 		}
 	}
-	want := "search_docs list_machines create_machine get_machine run_command read_file write_file pause_machine start_machine stop_machine " +
-		"fork_machine backup_machine list_backups delete_machine list_gpus list_regions list_secrets give_secrets set_network list_apps " +
-		"turn_app_on turn_app_off show_app open_app take_screenshot use_screen list_repositories open_pull_request whoami " +
-		"deploy_app list_deployments get_deployment redeploy delete_deployment deployment_logs"
+	want := "search_docs list_machines create_machine get_machine run_command read_file write_file download_link upload_link start_job get_job stop_job pause_machine " +
+		"delete_machine list_regions list_sizes list_apps " +
+		"turn_app_on turn_app_off list_new_machine_apps set_new_machine_app show_app open_app take_screenshot use_screen list_repositories open_pull_request whoami get_rules list_workspaces " +
+		"create_sandbox list_sandboxes sandbox_changes apply_sandbox update_sandbox save_sandbox list_sandbox_saves rewind_sandbox keep_sandbox delete_sandbox search_api run_code get_code_run stop_code_run list_code_runs " +
+		"deploy_app deploy_service deploy_project_map list_deployments get_deployment redeploy rollback_deployment restart_service " +
+		"push_image pause_deployment resume_deployment deployment_runs " +
+		"delete_deployment deployment_logs get_deployment_diagnosis run_job job_runs scale_deployment deploy_autoscaling set_deploy_autoscaling " +
+		"list_domains add_domain check_domain delete_domain list_tcp_ports add_tcp_port delete_tcp_port deployment_chats " +
+		"list_variables set_variable delete_variable add_instance remove_instance get_disk add_disk change_disk delete_disk " +
+		"list_environments copy_environment get_environment delete_environment deploy_request " +
+		"list_deploy_projects get_deploy_project create_deploy_project change_deploy_project delete_deploy_project get_deploy_alerts set_deploy_alerts " +
+		"change_deployment list_deploy_changes discard_deploy_change apply_deploy_changes deployment_metrics " +
+		"search_templates describe_template deploy_template detect_app " +
+		"list_deploy_repositories list_deploy_branches check_deploy_name deploy_activity get_deploy_rules " +
+		// (CI's and CD's, listed while CI is open to the key: tools_ci_test.go)
+		"list_ci setup_ci refresh_ci run_ci watch_ci read_ci_log open_ci_machine rerun_ci list_ci_workflows list_ci_tests list_ci_files " +
+		"read_ci_file start_ci set_ci " +
+		"list_ci_queue add_to_ci_queue remove_from_ci_queue fix_ci_clash list_ci_fixes undo_ci_fix list_ci_days " +
+		"list_cd_environments get_preview promote rollback request_approval"
 	if strings.Join(names, " ") != want {
 		t.Fatalf("tools %v", names)
 	}
@@ -342,11 +368,15 @@ func TestRunCommand(t *testing.T) {
 	if isErr || body["exit_code"] != 2.0 || body["stdout"] != "hello\n" || body["stderr"] != "warn\n" || body["truncated"] != false {
 		t.Fatalf("result %v", body)
 	}
-	if strings.Join(asked.Command, " ") != "echo hello" || asked.Env["A"] != "1" || asked.BinaryOutput {
+	if strings.Join(asked.Command, " ") != "echo hello" || asked.Env["A"] != "1" || asked.BinaryOutput || asked.User != "" {
 		t.Fatalf("asked %+v", asked)
 	}
 	isErr, _ = s.tool(3, "run_command", map[string]any{"machine": web.ID, "shell": "ls | wc -l", "root": true})
 	if isErr || asked.Shell != "ls | wc -l" || len(asked.Command) != 0 || asked.User != "root" {
+		t.Fatalf("asked %+v", asked)
+	}
+	// root false asks for the machine's user, as on a machine made with root; left out (above), nothing is asked: the machine's way
+	if isErr, _ = s.tool(30, "run_command", map[string]any{"machine": "web", "command": []string{"id"}, "root": false}); isErr || asked.User != "user" {
 		t.Fatalf("asked %+v", asked)
 	}
 	f.Exec = func(string, api.ExecRequest) api.ExecResult {
@@ -360,6 +390,7 @@ func TestRunCommand(t *testing.T) {
 }
 
 func TestToolErrorsAreResultsWithTheAPIsCode(t *testing.T) {
+	holdNothingOut(t)
 	f := fakeapi.New(t)
 	f.AddMachine("web", api.StateRunning)
 	s := start(t, connectTo(f))
@@ -444,7 +475,8 @@ func TestRequestsCarryingTheirOwnVersion(t *testing.T) {
 	}
 
 	res = ok(t, s.request(2, "tools/list", map[string]any{"_meta": modernMeta()}))
-	if res["resultType"] != "complete" || len(res["tools"].([]any)) != len(offered()) || res["cacheScope"] != "public" {
+	// (the list is the key's own: a team's databases' tools are listed where they are open to its account alone - databases_test.go)
+	if res["resultType"] != "complete" || len(res["tools"].([]any)) != len(offered()) || res["cacheScope"] != "private" {
 		t.Fatalf("tools/list %v", res)
 	}
 	call := map[string]any{"name": "run_command", "arguments": map[string]any{"machine": "web", "command": []string{"uname"}}, "_meta": modernMeta()}
@@ -538,12 +570,122 @@ func TestFiles(t *testing.T) {
 	if body["truncated"] != true || body["content"] != "h" || body["encoding"] != "text" {
 		t.Fatalf("a character cut in two is left off: %v", body)
 	}
-	if isErr, body = s.tool(6, "read_file", map[string]any{"machine": "web", "path": "home/none"}); !isErr || body["error"].(map[string]any)["code"] != "not_found" {
+	if isErr, body = s.tool(6, "read_file", map[string]any{"machine": "web", "path": "home/none"}); !isErr || body["error"].(map[string]any)["code"] != "not_found" || body["error"].(map[string]any)["detail"] != "no such file: home/none" {
 		t.Fatalf("read %v", body)
 	}
 }
 
+// A link to download a file or a folder, and one to upload: each used once with no key, by the line of curl the answer
+// gives - its bytes never in what the tools answer.
+func TestLinksMoveFilesOutsideTheWords(t *testing.T) {
+	f := fakeapi.New(t)
+	web := f.AddMachine("web", api.StateRunning)
+	f.SetFile(web.ID, "work/data.bin", []byte{0xff, 0x00, 0x01, 'z'})
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	isErr, body := s.tool(2, "download_link", map[string]any{"machine": "web", "path": "work/data.bin"})
+	link, _ := body["url"].(string)
+	if isErr || body["method"] != "GET" || body["machine"] != web.ID || !strings.HasPrefix(link, f.URL+"/v1/transfers/wmt_") ||
+		body["command"] != "curl -fsS -o 'data.bin' '"+link+"'" || body["most_bytes"] != nil {
+		t.Fatalf("%v", body)
+	}
+	res, err := http.Get(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || !bytes.Equal(got, []byte{0xff, 0x00, 0x01, 'z'}) {
+		t.Fatalf("%d %q", res.StatusCode, got)
+	}
+	if res, _ := http.Get(link); res == nil || res.StatusCode != 404 {
+		t.Fatalf("a link used twice: %v", res)
+	}
+
+	isErr, body = s.tool(3, "upload_link", map[string]any{"machine": "web", "path": "home/site", "archive": "tar.gz", "expires_in_s": 120})
+	link, _ = body["url"].(string)
+	if isErr || body["method"] != "PUT" || body["archive"] != "tar.gz" || body["command"] != "curl -fsS -T FILE '"+link+"'" || body["most_bytes"] != float64(5<<30) {
+		t.Fatalf("%v", body)
+	}
+	var packed bytes.Buffer
+	z := gzip.NewWriter(&packed)
+	tw := tar.NewWriter(z)
+	_ = tw.WriteHeader(&tar.Header{Name: "./index.html", Mode: 0o644, Size: 5, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("<h1/>"))
+	_ = tw.Close()
+	_ = z.Close()
+	req, _ := http.NewRequest(http.MethodPut, link, bytes.NewReader(packed.Bytes()))
+	if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != 204 {
+		t.Fatalf("upload: %v %v", res, err)
+	}
+	if got, ok := f.File(web.ID, "home/site/index.html"); !ok || string(got) != "<h1/>" {
+		t.Fatalf("unpacked %q %v", got, ok)
+	}
+
+	for _, c := range []struct {
+		args map[string]any
+		says string
+	}{
+		{map[string]any{"machine": "web", "path": "/etc/passwd"}, "path begins home/"},
+		{map[string]any{"machine": "web", "path": "home", "archive": "zip"}, "archive is tar or tar.gz"},
+		{map[string]any{"machine": "web", "path": "home/a", "expires_in_s": 30}, "expires_in_s is between 60 and 3600"},
+		{map[string]any{"machine": "web", "path": "home"}, "path begins home/"},
+	} {
+		if isErr, body := s.tool(4, "download_link", c.args); !isErr || !strings.Contains(fmt.Sprint(body), c.says) {
+			t.Fatalf("%v: %v", c.args, body)
+		}
+	}
+}
+
+// A job begun is answered at once, running; read on from where its log was left, it says how it ended; stopped, it says so;
+// and without one named, the machine's jobs are listed.
+func TestJobs(t *testing.T) {
+	f := fakeapi.New(t)
+	f.JobReads, f.JobExit = 2, 3
+	f.AddMachine("web", api.StateRunning)
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	isErr, job := s.tool(2, "start_job", map[string]any{"machine": "web", "shell": "make all"})
+	id, _ := job["id"].(string)
+	if isErr || job["state"] != "running" || !strings.HasPrefix(id, "job_") || fmt.Sprint(job["command"]) != "[/bin/sh -lc make all]" {
+		t.Fatalf("%v", job)
+	}
+	isErr, got := s.tool(3, "get_job", map[string]any{"machine": "web", "job": id})
+	if isErr || got["state"] != "running" || got["log"] != "line 1\n" || got["next_offset"] != 7.0 {
+		t.Fatalf("%v", got)
+	}
+	isErr, got = s.tool(4, "get_job", map[string]any{"machine": "web", "job": id, "offset": 7})
+	if isErr || got["state"] != "exited" || got["exit_code"] != 3.0 || got["log"] != "line 2\n" || got["offset"] != 7.0 || got["next_offset"] != 14.0 {
+		t.Fatalf("%v", got)
+	}
+	_, other := s.tool(5, "start_job", map[string]any{"machine": "web", "command": []string{"sleep", "600"}})
+	isErr, stopped := s.tool(6, "stop_job", map[string]any{"machine": "web", "job": other["id"]})
+	if isErr || stopped["state"] != "stopped" || stopped["exit_code"] != 143.0 {
+		t.Fatalf("%v", stopped)
+	}
+	isErr, listed := s.tool(7, "get_job", map[string]any{"machine": "web"})
+	if data, _ := listed["data"].([]any); isErr || len(data) != 2 || data[0].(map[string]any)["id"] != other["id"] {
+		t.Fatalf("%v", listed)
+	}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		says string
+	}{
+		{"start_job", map[string]any{"machine": "web"}, "say what to run"},
+		{"start_job", map[string]any{"machine": "web", "command": []string{"x"}, "shell": "y"}, "not both"},
+		{"stop_job", map[string]any{"machine": "web"}, "say which job"},
+		{"get_job", map[string]any{"machine": "web", "offset": 3}, "name it"},
+		{"get_job", map[string]any{"machine": "web", "job": "job_01jb2xk3n4p5q6r7s8t9v0w1x2"}, "no such job"},
+	} {
+		if isErr, body := s.tool(8, c.tool, c.args); !isErr || !strings.Contains(fmt.Sprint(body), c.says) {
+			t.Fatalf("%s %v: %v", c.tool, c.args, body)
+		}
+	}
+}
+
 func TestMachineTools(t *testing.T) {
+	holdNothingOut(t)
 	f := fakeapi.New(t)
 	s := start(t, connectTo(f))
 	s.initialize("2025-11-25")
@@ -590,7 +732,8 @@ func TestMachineTools(t *testing.T) {
 		args       map[string]any
 		code, want string
 	}{
-		{map[string]any{"machine": "box", "cpus": 8}, "invalid_request", "cpus is only for a fork from a backup: a fork of the machine as it is now keeps its size"},
+		{map[string]any{"machine": "box", "cpus": 8}, "invalid_request", "cpus and size are only for a fork from a backup: a fork of the machine as it is now keeps its size"},
+		{map[string]any{"machine": "box", "size": "ultra-1x-2gb"}, "invalid_request", "cpus and size are only for a fork from a backup: a fork of the machine as it is now keeps its size"},
 		{map[string]any{"machine": "box", "backup": "20261023T120000Z-ffffffff"}, "not_found", "no such backup"},
 		{map[string]any{"machine": "box-2", "backup": "latest"}, "conflict", "no backup of it yet: back it up first"},
 	} {
@@ -616,14 +759,20 @@ func TestMachineTools(t *testing.T) {
 		t.Fatalf("create %v", m)
 	}
 	// 16 is not offered yet: the API's own words come back to the agent
-	if isErr, m := s.tool(33, "create_machine", map[string]any{"name": "huge", "cpus": 16}); !isErr || fmt.Sprint(m["error"].(map[string]any)["detail"]) != "16 CPUs are not offered yet: choose 2, 4 or 8" {
+	if isErr, m := s.tool(33, "create_machine", map[string]any{"name": "huge", "cpus": 16}); !isErr || fmt.Sprint(m["error"].(map[string]any)["detail"]) != "CPU 16X is not offered yet: choose CPU 1X, 2X, 4X or 8X" {
 		t.Fatalf("create at 16 CPUs %v", m)
 	}
-	if isErr, g := s.tool(25, "list_gpus", map[string]any{}); isErr || g["for_sale"] != true || len(g["data"].([]any)) != 1 {
-		t.Fatalf("gpus %v", g)
+	// (no GPU is named or offered to an agent, nor anywhere in the product - the owner, 15, 23 and 29 Nov)
+	if raw, err := os.ReadFile("tools.json"); err != nil || strings.Contains(strings.ToLower(string(raw)), "gpu") {
+		t.Fatalf("the agents' tools name a GPU (%v)", err)
 	}
 	if isErr, r := s.tool(26, "list_regions", nil); isErr || len(r["data"].([]any)) != 2 || r["next"] != nil {
 		t.Fatalf("regions %v", r)
+	}
+	// the sizes, each product's list its own: Machines' under data, Deploy's ten under deploy
+	if isErr, z := s.tool(28, "list_sizes", nil); isErr || z["object"] != "list" || len(z["data"].([]any)) == 0 || len(z["deploy"].([]any)) != 10 ||
+		z["deploy"].([]any)[0].(map[string]any)["size"] != "standard-1x-256mb" {
+		t.Fatalf("sizes %v", z)
 	}
 	if isErr, me := s.tool(27, "whoami", map[string]any{}); isErr || me["account"].(map[string]any)["id"] != "acc_test" {
 		t.Fatalf("whoami %v", me)
@@ -634,6 +783,7 @@ func TestMachineTools(t *testing.T) {
 // saying what it waits for - the OK of the person who made the key first, asked with a key, then a full manager's, an owner's or an admin's.
 // A full manager's own fork is made at once, and answered as the machine it is.
 func TestAMembersForkWaits(t *testing.T) {
+	holdNothingOut(t)
 	f := fakeapi.New(t)
 	f.Org = &fakeapi.Org{ID: "acc_00000000000000000000000077", Name: "Acme", Role: api.RoleMember, Teams: []string{f.Project()},
 		Person: api.Person{ID: "acc_0000000000000000000000ada1", Name: "Ada Lovelace"}}
@@ -667,6 +817,37 @@ func TestAMembersForkWaits(t *testing.T) {
 	f.Org.Levels = map[string]string{f.Project(): api.LevelFull}
 	if isErr, m := s.tool(5, "fork_machine", map[string]any{"machine": "box"}); isErr || m["object"] != "machine" || m["name"] != "box-fork" || m["note"] != nil {
 		t.Fatalf("a full manager's own fork: %v", m)
+	}
+}
+
+// The apps new machines come with: listed, and an AI app turned on and off for the machines made from now on; what every new
+// machine comes with is a conflict, an app that is not an app's name is refused before any call, and on is said.
+func TestNewMachineAppTools(t *testing.T) {
+	f := fakeapi.New(t)
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	isErr, list := s.tool(2, "list_new_machine_apps", map[string]any{})
+	data, _ := list["data"].([]any)
+	if isErr || list["object"] != "list" || len(data) != 13 || data[5].(map[string]any)["name"] != "codex" || data[5].(map[string]any)["on"] != false ||
+		data[1].(map[string]any)["default"] != true || data[5].(map[string]any)["logo"] == nil {
+		t.Fatalf("list %v", list)
+	}
+	isErr, on := s.tool(3, "set_new_machine_app", map[string]any{"app": "codex", "on": true})
+	if isErr || on["name"] != "codex" || on["on"] != true {
+		t.Fatalf("on %v", on)
+	}
+	isErr, off := s.tool(4, "set_new_machine_app", map[string]any{"app": "codex", "on": false})
+	if isErr || off["on"] != false {
+		t.Fatalf("off %v", off)
+	}
+	if isErr, _ := s.tool(5, "set_new_machine_app", map[string]any{"app": "editor", "on": false}); !isErr {
+		t.Fatal("the code editor was turned off for new machines")
+	}
+	if isErr, _ := s.tool(6, "set_new_machine_app", map[string]any{"app": "codex"}); !isErr {
+		t.Fatal("no on was said")
+	}
+	if isErr, _ := s.tool(7, "set_new_machine_app", map[string]any{"app": "Bad Name", "on": true}); !isErr {
+		t.Fatal("not an app's name")
 	}
 }
 
@@ -795,8 +976,10 @@ func TestAKeyThatStopsWorkingIsReadAgain(t *testing.T) {
 	}
 }
 
-// The secrets tools name secrets and never carry a value: none takes one, and none answers one.
+// The secrets tools name secrets and never carry a value: none takes one, and none answers one. (set_variable alone takes a value:
+// a deployment's plain one, which the API refuses from an agent where it looks like a secret.)
 func TestSecretToolsNameSecretsAndNeverCarryAValue(t *testing.T) {
+	holdNothingOut(t)
 	f := fakeapi.New(t)
 	const value = "made-up-value-91c2"
 	c, err := connectTo(f)()
@@ -812,7 +995,7 @@ func TestSecretToolsNameSecretsAndNeverCarryAValue(t *testing.T) {
 	for _, raw := range list {
 		tl := raw.(map[string]any)
 		props := tl["inputSchema"].(map[string]any)["properties"].(map[string]any)
-		if _, takes := props["value"]; takes {
+		if _, takes := props["value"]; takes && tl["name"] != "set_variable" {
 			t.Fatalf("%s takes a value", tl["name"])
 		}
 	}
@@ -853,6 +1036,7 @@ func TestSecretToolsNameSecretsAndNeverCarryAValue(t *testing.T) {
 // list_secrets shows an AI key as the API keeps it: its preset, the hosts it is sent to and that it is on every machine;
 // and a machine says the keys that reach it. Never the key.
 func TestListSecretsShowsTheAIKeysAndWhereTheyGo(t *testing.T) {
+	holdNothingOut(t)
 	f := fakeapi.New(t)
 	const value = "made-up-ai-key-0f3b"
 	c, err := connectTo(f)()

@@ -24,6 +24,7 @@ var machineCommands = map[string]subcommand{
 	"start":     moveCommand("start"),
 	"stop":      moveCommand("stop"),
 	"archive":   moveCommand("archive"),
+	"restore":   (*app).machinesRestore,
 	"fork":      (*app).machinesFork,
 	"hand-off":  (*app).machinesHandOff,
 	"take-back": (*app).machinesTakeBack,
@@ -222,8 +223,8 @@ func (a *app) machinesCreate(ctx context.Context, args []string) error {
 	name := fs.String("name", "", "a name for people (ids are made by the API)")
 	project := fs.String("project", "", "its project; the account's first when left out")
 	region := fs.String("region", "", "a region to run near (wm regions)")
-	gpu := fs.String("gpu", "", "a GPU to give it (wm gpus)")
-	cpus := fs.Int("cpus", 0, "its CPUs: 2, 4 or 8, with 2 GB of memory each (2 when left out; not with --gpu)")
+	cpus := fs.Int("cpus", 0, "its CPU size, Ultra: 1 for CPU 1X, 2, 4 or 8, with 2 GB of memory for each (2 when left out)")
+	size := fs.String("size", "", "its size by its `ID` (wm sizes), such as ultra-1x-2gb or standard-8x-2gb, in place of --cpus")
 	labels := labelFlag{}
 	fs.Var(labels, "label", "a `key=value` label; repeat for more")
 	var secrets listFlag
@@ -236,8 +237,10 @@ func (a *app) machinesCreate(ctx context.Context, args []string) error {
 		"(30m to 24h; 30m when left out)")
 	putAway := fs.Duration("put-away", 0, "archive it once nobody has used it this long (1h to 720h)")
 	kind := fs.String("type", "", "make it as one of its team's machine types says, by name or id (wm machines types): not with "+
-		"--cpus, --gpu, --internet, --no-sleep, --idle-after, --put-away or --desktop")
+		"--cpus, --size, --internet, --no-sleep, --idle-after, --put-away or --desktop")
 	desktop := fs.Bool("desktop", false, "turn its desktop on behind the answer, so that a first picture of it finds it ready")
+	root := fs.Bool("root", false, "run its commands and terminals as root, unless one asks for its user (wm exec --root=false); its "+
+		"user has sudo either way")
 	w := waitFlags(fs)
 	words, err := parse(fs, args)
 	if err != nil {
@@ -248,11 +251,11 @@ func (a *app) machinesCreate(ctx context.Context, args []string) error {
 	}
 	switch {
 	case *cpus == 16:
-		return usagef("16 CPUs are not offered yet: choose 2, 4 or 8")
-	case *cpus != 0 && *cpus != 2 && *cpus != 4 && *cpus != 8:
-		return usagef("--cpus is 2, 4 or 8")
-	case *cpus != 0 && *gpu != "":
-		return usagef("--cpus is for a machine without a GPU: a GPU machine's size comes with it")
+		return usagef("CPU 16X is not offered yet: choose CPU 1X, 2X, 4X or 8X")
+	case *cpus != 0 && *cpus != 1 && *cpus != 2 && *cpus != 4 && *cpus != 8:
+		return usagef("--cpus is 1, 2, 4 or 8")
+	case *size != "" && *cpus != 0:
+		return usagef("say --size or --cpus, not both")
 	}
 	if *noSleep && *idleAfter != 0 {
 		return usagef("--idle-after is for a machine that pauses when idle; --no-sleep never does")
@@ -264,8 +267,8 @@ func (a *app) machinesCreate(ctx context.Context, args []string) error {
 	if *putAway != 0 && (*putAway%time.Second != 0 || *putAway < time.Hour || *putAway > 720*time.Hour) {
 		return usagef("--put-away is whole seconds from 1h to 720h")
 	}
-	if *kind != "" && (*cpus != 0 || *gpu != "" || *internet != "" || len(allow) > 0 || *noSleep || *idleAfter != 0 || *putAway != 0 || *desktop) {
-		return usagef("a machine of a type is made as the type says: leave out --cpus, --gpu, --internet, --allow, --no-sleep, --idle-after, --put-away and --desktop")
+	if *kind != "" && (*cpus != 0 || *size != "" || *internet != "" || len(allow) > 0 || *noSleep || *idleAfter != 0 || *putAway != 0 || *desktop) {
+		return usagef("a machine of a type is made as the type says: leave out --cpus, --size, --internet, --allow, --no-sleep, --idle-after, --put-away and --desktop")
 	}
 	for _, n := range secrets {
 		if !api.ValidSecretName(n) {
@@ -281,7 +284,8 @@ func (a *app) machinesCreate(ctx context.Context, args []string) error {
 		return err
 	}
 	deadline := time.Now().Add(*w.timeout)
-	mc := api.MachineCreate{Name: *name, Region: *region, GPU: *gpu, CPUs: *cpus, Secrets: secrets, Network: network, WaitS: w.waitS(), Type: *kind, Desktop: *desktop}
+	mc := api.MachineCreate{Name: *name, Region: *region, CPUs: *cpus, Size: *size, Secrets: secrets, Network: network, WaitS: w.waitS(), Type: *kind, Desktop: *desktop,
+		Root: *root}
 	if len(labels) > 0 {
 		mc.Labels = labels
 	}
@@ -349,6 +353,10 @@ func (a *app) printDetail(m *api.Machine) error {
 		d.line("paused", m.PauseReason.Why)
 	}
 	d.line("project", m.Project)
+	if m.Sandbox != nil {
+		// (an agent's sandbox: the machine wm sandbox apply copies its changes into)
+		d.line("sandbox of", m.Sandbox.Machine)
+	}
 	if m.MadeBy != nil {
 		// in an organisation, who made it and whose it is - it runs within its holder's own limits there while they are
 		// in it; in a person's own account nobody else is named, and nothing is said
@@ -359,16 +367,13 @@ func (a *app) printDetail(m *api.Machine) error {
 	}
 	switch {
 	case m.Size != nil:
-		size := num(m.Size.CPUs) + " CPU, " + num(m.Size.MemoryGB) + " GB memory"
+		size := standardSaid(*m) + "CPU " + num(m.Size.CPUs) + "X · " + num(m.Size.MemoryGB) + " GB"
 		if m.Size.DiskGB > 0 {
 			size += ", " + num(m.Size.DiskGB) + " GB disk"
 		}
 		d.line("size", size)
 	case m.CPUs != nil && m.MemoryGB != nil:
-		d.line("size", strconv.Itoa(*m.CPUs)+" CPU, "+num(*m.MemoryGB)+" GB memory")
-	}
-	if m.GPU != nil {
-		d.line("gpu", gpuOf(m.GPU))
+		d.line("size", standardSaid(*m)+"CPU "+strconv.Itoa(*m.CPUs)+"X · "+num(*m.MemoryGB)+" GB")
 	}
 	d.line("location", place(m.Location))
 	d.line("pauses", pausesOf(m))
@@ -376,10 +381,19 @@ func (a *app) printDetail(m *api.Machine) error {
 	d.line("secrets", strings.Join(m.Secrets, ", "))
 	d.line("ai keys", strings.Join(m.AIKeys, ", "))
 	d.line("internet", networkLine(m.Network))
+	if m.Root {
+		d.line("runs as", "root, unless a command asks for its user")
+	}
 	d.line("files encrypted", yesNo(m.FilesSealed))
 	d.line("running time", span(m.RunningSeconds))
 	if m.DiskBytes > 0 {
 		d.line("disk used", humanBytes(float64(m.DiskBytes)))
+	}
+	if m.Disk != nil {
+		d.line("disk inside", humanBytes(float64(m.Disk.UsedBytes))+" of "+humanBytes(float64(m.Disk.SizeBytes)))
+	}
+	if m.Warning != "" {
+		d.line("warning", m.Warning)
 	}
 	if m.CPUCores > 0 {
 		d.line("CPUs used", num(float64(int(m.CPUCores*100))/100))
@@ -455,6 +469,35 @@ func (a *app) machinesRemove(ctx context.Context, args []string) error {
 	return nil
 }
 
+func (a *app) machinesRestore(ctx context.Context, args []string) error {
+	fs := a.flags("machines restore", "wm machines restore <machine>...", "Bring back machines an agent deleted, within 24 hours of it: each comes back "+
+		"archived, as it was held, and start runs it again. A machine you deleted yourself, or one whose day is out, is gone for good. "+
+		"Name one by its id: wm machines ls --state deleted lists those kept.")
+	words, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := count(words, 1, -1, "which machine"); err != nil {
+		return err
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var out []api.Machine
+	for _, id := range words {
+		m, err := c.RestoreMachine(ctx, id)
+		if m != nil {
+			out = append(out, *m)
+		}
+		if err != nil {
+			_ = a.printMoved(out)
+			return err
+		}
+	}
+	return a.printMoved(out)
+}
+
 // moveCommand is pause, start, stop or archive, for one machine or several.
 func moveCommand(action string) subcommand {
 	about := map[string]string{
@@ -524,15 +567,15 @@ func (a *app) printMoved(list []api.Machine) error {
 func (a *app) machinesFork(ctx context.Context, args []string) error {
 	fs := a.flags("machines fork", "wm machines fork <machine> [flags]", "Fork a machine: a new machine of its own, made from it "+
 		"as it is now - or, with --backup, from one of its backups, starting afresh from its files, at "+
-		"the original's size or the one --cpus asks. Its name is the original's with -fork after it, and its labels the original's, unless given. "+
+		"the original's size or the one --size or --cpus asks. Its name is the original's with -fork after it, and its labels the original's, unless given. "+
 		"In an organisation, a member's fork waits for the OK of a full manager of its team, an owner or an admin: wm prints the request, "+
 		"and the fork is made once it is approved (wm requests).")
 	name := fs.String("name", "", "the fork's name")
 	labels := labelFlag{}
 	fs.Var(labels, "label", "a `key=value` label for the fork, in place of the original's; repeat for more")
 	backup := fs.String("backup", "", "make it from one of the machine's backups: its `id`, or latest for its newest (wm machines backups)")
-	cpus := fs.Int("cpus", 0, "with --backup: its CPUs, 2, 4 or 8, with 2 GB of memory each (the original's when left out; "+
-		"not for a GPU machine)")
+	cpus := fs.Int("cpus", 0, "with --backup: its CPU size, Ultra: 1 for CPU 1X, 2, 4 or 8, with 2 GB of memory for each (the original's when left out)")
+	size := fs.String("size", "", "with --backup: its size by its `ID` (wm sizes), such as standard-8x-2gb, in place of --cpus")
 	forWhom := fs.String("for", "", "fork it for a teammate - their @handle, id, e-mail address or GitHub login - cleared before it is theirs; "+
 		"it waits for your OK in the dashboard (wm requests)")
 	team := fs.String("team", "", "with --for: the team of theirs it goes into, when it is another than its own")
@@ -547,18 +590,22 @@ func (a *app) machinesFork(ctx context.Context, args []string) error {
 	}
 	switch {
 	case *cpus == 16:
-		return usagef("16 CPUs are not offered yet: choose 2, 4 or 8")
-	case *cpus != 0 && *cpus != 2 && *cpus != 4 && *cpus != 8:
-		return usagef("--cpus is 2, 4 or 8")
+		return usagef("CPU 16X is not offered yet: choose CPU 1X, 2X, 4X or 8X")
+	case *cpus != 0 && *cpus != 1 && *cpus != 2 && *cpus != 4 && *cpus != 8:
+		return usagef("--cpus is 1, 2, 4 or 8")
 	case *cpus != 0 && *backup == "":
 		return usagef("--cpus is only for a fork from a backup (--backup): a fork of the machine as it is now keeps its size")
+	case *size != "" && *backup == "":
+		return usagef("--size is only for a fork from a backup (--backup): a fork of the machine as it is now keeps its size")
+	case *size != "" && *cpus != 0:
+		return usagef("say --size or --cpus, not both")
 	}
 	if *forWhom != "" {
 		if *name != "" || len(labels) > 0 {
 			return usagef("a fork for a teammate is named after the machine: leave --name and --label out")
 		}
 		if *backup != "" {
-			return usagef("a fork for a teammate is of the machine as it is now: leave --backup and --cpus out")
+			return usagef("a fork for a teammate is of the machine as it is now: leave --backup, --size and --cpus out")
 		}
 		return a.give(ctx, words[0], *forWhom, *team, *why, true)
 	}
@@ -567,7 +614,7 @@ func (a *app) machinesFork(ctx context.Context, args []string) error {
 		return err
 	}
 	deadline := time.Now().Add(*w.timeout)
-	mf := api.MachineFork{Backup: *backup, CPUs: *cpus, WaitS: w.waitS()}
+	mf := api.MachineFork{Backup: *backup, CPUs: *cpus, Size: *size, WaitS: w.waitS()}
 	if *name != "" {
 		mf.Name = name
 	}

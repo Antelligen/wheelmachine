@@ -78,7 +78,7 @@ hour). `wm ports ls box` lists a machine's ports, and `wm ports close box 8080` 
 
 `wm login` shows a short code and opens https://app.wheelmachine.ai/device. Sign in, type the code and approve; a key
 with every scope also needs a code we e-mail you. wm gets a key of its own, named `wm on <this computer>`; revoke it on
-the Keys page. With no browser here, open the address on any device, or keep a key you already have with
+the API page. With no browser here, open the address on any device, or keep a key you already have with
 `wm login --key`.
 
 The key comes from `WHEELMACHINE_API_KEY`, else from the file `wm login` writes: `$XDG_CONFIG_HOME/wheelmachine/config.json`,
@@ -93,17 +93,31 @@ exit with the command's own code.
     wm deploy                                            # the folder you are in: shows what goes, asks in a terminal, waits until it is live
     wm deploy acme/shop --branch main                    # a repository of your connections
     wm deploy https://github.com/acme/shop --start "npm start" --port 3000
+    wm deploy --template nextjs                          # a template: its files are sent for you (wm deployments templates)
     wm deployments ls                                    # their states and addresses
     wm deployments logs shop --kind app                  # what the app writes
     wm deployments redeploy shop                         # fetch and build it again: a build that fails leaves the live version
-    wm deployments rm shop                               # it and its machine, with all its files
+    wm deployments redeploy shop --commit 4f2a9c1        # a commit one of its runs shows, as it was: a failed one tried again
+    wm deployments rollback shop                         # the version live before, live again: nothing fetched or built
+    wm deployments push-image shop ghcr.io/acme/shop:1   # its live version as an image, to run wherever containers run
+    wm deployments projects alerts shop --off busy       # its alerts, and who gets them by e-mail: busy turned off
+    wm deployments chats add shop slack --name "#ops"    # its alerts in a Slack channel too: asks for the webhook's address
+    wm deployments chats test shop "#ops"                # a test message there now
+    wm deployments rm shop                               # it and everything of it: its files and its versions
 
-Each deployment runs on a machine of its own at a public address, and is charged as any machine is, builds included. It
-pauses once nobody has visited for 30 minutes and its app is quiet, and the next visit wakes it, unless `--always-on`; one
-made from a team's machine type pauses as the type says. A folder goes without keys, tokens and settings, what its
-`.gitignore` files name, `node_modules` and links: wm shows what goes and, in a terminal, asks first; without one it asks
-nothing, and the folder you are in goes only with `--yes`. `wm-mcp` has Deploy's tools too. See
-https://docs.wheelmachine.ai/deploy.html.
+Each deployment answers at a public address of its own, and is charged by the second while it runs, as its size is
+priced. Its builds are free until the first version is live, up to 3 hours a day for the account; after that, new
+versions build beside the live one. It runs all the time unless `--sleep-when-idle`: then it sleeps once nobody has
+visited for 30 minutes - or for as long as `--idle-after` says, from 5m to 24h, which turns it on too - and its app is
+quiet, and the next visit wakes it; one made from a team's type sleeps as the type says.
+`wm deployments pause` stops it until `wm deployments resume`. `wm deployments push-image` pushes a version of it to a registry - GitHub's,
+Docker Hub, your own - as a standard container image, to run wherever containers run; `--username` and
+`--password-secret` sign in to a private one. A folder goes without keys, tokens and
+settings, what its `.gitignore` files name, `node_modules` and links: wm shows what goes and, in a terminal, asks first;
+without one it asks nothing, and the folder you are in goes only with `--yes`. A project's alerts go by e-mail, and to
+the Slack and Discord channels and Telegram chats `wm deployments chats add` connects: the webhook's address or the
+bot's token is asked for, or read from standard input, never taken from the command line. `wm-mcp` has Deploy's tools
+too. See https://docs.wheelmachine.ai/deploy.html.
 
 ## Credit
 
@@ -113,8 +127,9 @@ https://docs.wheelmachine.ai/deploy.html.
     wm credit buy 25                                     # buy 25 of the account's currency: prints a link to pay it
     wm credit currency GBP                               # count the credit in pounds, until your first purchase, or until we change it for you
 
-Credit is bought in 10, 25, 50 or 100 of your account's currency through Paddle. See
-https://docs.wheelmachine.ai/billing.html.
+Credit is bought in 10, 25, 50 or 100 of your account's currency through Paddle - or, where `wm credit` says so, any whole
+amount from 10 to 25,000 in one payment (a new account up to 1,000 in all, until one of its purchases has been paid
+for 14 days). See https://docs.wheelmachine.ai/billing.html.
 
 ## Organisations
 
@@ -138,8 +153,10 @@ fork is made, named, labelled and sized as you asked, once it is approved.
 
 `wm ssh <machine>` opens an interactive shell in a machine - a terminal of its own, over the API's terminal
 endpoint (a WebSocket). The local terminal goes into raw mode so keys reach the machine as they are typed, follows
-window changes, and is put back on exit; `--root` opens it as root inside the machine, `--cwd` starts it elsewhere.
-`wm ssh <machine> -- <command>` runs one command on a terminal instead of a shell (`wm ssh box -- top`).
+window changes, and is put back on exit; `--root` opens it as root inside the machine and `--root=false` as its user - left
+out, as the machine runs its terminals: as root on a machine made with `wm machines create --root`, else as its user, who has
+`sudo` - and `--cwd` starts it elsewhere. `wm ssh <machine> -- <command>` runs one command on a terminal instead of a shell
+(`wm ssh box -- top`).
 
 ## scp, sftp and your own ssh
 
@@ -178,12 +195,15 @@ for the server alone, with only the scopes it needs, is the safest:
     wm keys create agent --scope machines:read,machines:write,machines:exec
 
 Tools: `list_machines`, `create_machine`, `get_machine`, `run_command`, `read_file`, `write_file`, `pause_machine`,
-`start_machine`, `stop_machine`, `fork_machine`, `backup_machine`, `list_backups`, `delete_machine`, `list_gpus`,
-`list_regions`, `list_secrets`, `give_secrets`, `set_network`, `list_apps`, `turn_app_on`, `turn_app_off`, `show_app`, `open_app`,
-`take_screenshot`, `use_screen`, `list_repositories`, `open_pull_request`, `whoami`. Each answers compact JSON; `take_screenshot`, and `use_screen` when asked for a
+`start_machine`, `stop_machine`, `fork_machine`, `backup_machine`, `list_backups`, `delete_machine`,
+`list_regions`, `list_secrets`, `give_secrets`, `set_network`, `list_apps`, `list_new_machine_apps`, `set_new_machine_app`, `turn_app_on`, `turn_app_off`, `show_app`, `open_app`,
+`take_screenshot`, `use_screen`, `list_repositories`, `open_pull_request`, `whoami`, and for a sandbox of a machine - a live
+fork of it for an agent to work in - `create_sandbox`, `list_sandboxes`, `sandbox_changes`, `apply_sandbox`, `save_sandbox`,
+`list_sandbox_saves`, `rewind_sandbox` and `delete_sandbox`. Each answers compact JSON; `take_screenshot`, and `use_screen` when asked for a
 picture, answer a real picture beside it, which shows whatever is on the screen and goes on to your model's provider. A failed
 call comes back as a result with `isError` and the API's `code` and `detail`. The secrets tools name secrets only: no tool takes
-or answers a value.
+or answers a secret's value. Deploy's `deployment_chats` takes a webhook's address or a bot's token to connect a chat, and
+never answers it.
 
 `search_docs` looks in the docs, and reads a page of them, so that an agent need not guess a flag or a route. It needs no key. It
 reads the docs from `https://docs.wheelmachine.ai` (`WHEELMACHINE_DOCS_URL` to read them from elsewhere), and keeps a copy in this

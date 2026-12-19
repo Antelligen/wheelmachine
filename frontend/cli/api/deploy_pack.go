@@ -3,6 +3,7 @@ package api
 import (
 	"archive/tar"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -332,17 +333,29 @@ func (p *PackedFolder) write(dir string, o FolderOptions) error {
 	return zipped.Close()
 }
 
-// The files at a folder's top that say how it builds and starts, as the API reads them by name; and those whose contents
-// it reads. The rest it needs only to know are there.
+// The files at a folder's top that say how it builds and starts, as the API reads them by name - an app of one file's
+// program, and Bun's and Deno's names, among them - and those whose contents it reads, Deno's config among them. The rest it
+// needs only to know are there. The API reads by the same lists, and tests hold the two alike.
 var (
 	deployDetectNames = []string{"package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt", "pyproject.toml",
-		"uv.lock", "Pipfile", "manage.py", "main.py", "app.py", "Procfile", "go.mod", "Cargo.toml", "index.html", "Dockerfile"}
-	deployDetectRead = map[string]bool{"package.json": true, "requirements.txt": true, "pyproject.toml": true, "Pipfile": true, "Procfile": true,
-		"go.mod": true, "Cargo.toml": true}
+		"uv.lock", "Pipfile", "manage.py", "main.py", "app.py", "Procfile", "go.mod", "Cargo.toml", "index.html", "Dockerfile", "start.sh",
+		"run.sh", "next.config.js", "next.config.mjs", "next.config.ts", "server.ts", "server.js", "server.mjs", "index.ts", "index.js",
+		"index.mjs", "main.ts", "main.js", "main.mjs", "app.ts", "app.js", "app.mjs", "bun.lock", "bun.lockb", "bunfig.toml", "deno.json",
+		"deno.jsonc", "deno.lock"}
+	deployDetectRead = map[string]bool{"package.json": true, "requirements.txt": true, "pyproject.toml": true, "Pipfile": true, "manage.py": true,
+		"main.py": true, "app.py": true, "Procfile": true, "go.mod": true, "Cargo.toml": true, "Dockerfile": true, "start.sh": true, "run.sh": true,
+		"next.config.js": true, "next.config.mjs": true, "next.config.ts": true, "server.ts": true, "server.js": true, "server.mjs": true,
+		"index.ts": true, "index.js": true, "index.mjs": true, "main.ts": true, "main.js": true, "main.mjs": true, "app.ts": true, "app.js": true,
+		"app.mjs": true, "deno.json": true, "deno.jsonc": true}
 )
 
+// The most of the files' contents told to the API in all, as JSON writes them: under what it takes of the call, with room for
+// the rest.
+const deployDetectWordsMost = 768 << 10
+
 // FolderDetect is what to ask DetectDeployment of a folder about to be sent: what goes of those files, and nothing a link
-// leads to, which could be anywhere.
+// leads to, which could be anywhere. Their contents come in the order of their names, each while it still fits within
+// deployDetectWordsMost; the name alone where it does not.
 func FolderDetect(dir string, o FolderOptions) DeployDetect {
 	files := map[string]*string{}
 	root, err := filepath.EvalSymlinks(dir)
@@ -351,6 +364,7 @@ func FolderDetect(dir string, o FolderOptions) DeployDetect {
 	}
 	rules := newFolderRules(root, o)
 	rules.enter("")
+	sent := 0
 	for _, name := range deployDetectNames {
 		path := filepath.Join(root, name)
 		info, err := os.Lstat(path)
@@ -360,15 +374,18 @@ func FolderDetect(dir string, o FolderOptions) DeployDetect {
 		files[name] = nil
 		if deployDetectRead[name] && info.Size() <= deployDetectMost {
 			if text, err := readRegular(path, info, deployDetectMost); err == nil {
-				files[name] = Ptr(text)
+				if quoted, err := json.Marshal(text); err == nil && sent+len(quoted) <= deployDetectWordsMost {
+					sent += len(quoted)
+					files[name] = Ptr(text)
+				}
 			}
 		}
 	}
 	return DeployDetect{Files: files}
 }
 
-// FolderName is a name for a deployment of a folder: the folder's, in the shape a machine's name takes; "" for one that
-// has none.
+// FolderName is a name for a deployment of a folder: the folder's, in the shape a deployment's name takes; "" for one
+// that has none.
 func FolderName(dir string) string {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -378,7 +395,7 @@ func FolderName(dir string) string {
 }
 
 // The name the API gives a deployment made of a repository or an address, when none is said: its last part, in the shape
-// a machine's name takes ("app" for one with nothing to go by).
+// a deployment's name takes ("app" for one with nothing to go by).
 func SourceName(repo, address string) string {
 	from := strings.Trim(strings.TrimSpace(repo), "/")
 	if address != "" {
@@ -386,6 +403,18 @@ func SourceName(repo, address string) string {
 	}
 	name := deployNameShape(strings.TrimSuffix(from[strings.LastIndexByte(from, '/')+1:], ".git"))
 	if name == "" {
+		return "app"
+	}
+	return name
+}
+
+// ImageName is the name a deployment of an image takes when none is given, as the API gives it: the last part of the image's
+// name, without its tag or digest (web of ghcr.io/acme/web:1.4), in a name's shape.
+func ImageName(image string) string {
+	name, _, _ := strings.Cut(strings.TrimSpace(image), "@")
+	name = name[strings.LastIndexByte(name, '/')+1:]
+	name, _, _ = strings.Cut(name, ":")
+	if name = deployNameShape(name); name == "" {
 		return "app"
 	}
 	return name

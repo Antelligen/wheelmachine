@@ -69,7 +69,7 @@ func writeProblem(w http.ResponseWriter, status int, code, detail string, retryA
 func machineJSON(w http.ResponseWriter, status int, id string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	fmt.Fprintf(w, `{"id":%q,"object":"machine","name":"","project":"prj_1","state":"running","gpu":null,"size":null,"location":null,"labels":{},"files_sealed":true,"running_seconds":0,"created_at":"2026-10-23T12:00:00Z","last_used_at":null}`, id)
+	fmt.Fprintf(w, `{"id":%q,"object":"machine","name":"","project":"prj_1","state":"running","size":null,"location":null,"labels":{},"files_sealed":true,"running_seconds":0,"created_at":"2026-10-23T12:00:00Z","last_used_at":null}`, id)
 }
 
 func TestRetryHonoursRetryAfter(t *testing.T) {
@@ -1309,7 +1309,7 @@ func TestAForkIsAnsweredWithTheMachineOrWithTheRequestThatWaits(t *testing.T) {
 			_, _ = io.WriteString(w, `{"id":"rq_01jb2xk3n4p5q6r7s8t9v0w1x2","object":"request","kind":"fork","way":"give",`+
 				`"machine":{"id":"m_00000000000000000000000001","name":"web"},"holder":{"id":"acc_ada","name":"Ada"},`+
 				`"receiver":{"id":"acc_ada","name":"Ada"},"asked_by":{"id":"acc_ada","name":"Ada"},"from_team":"prj_1","to_team":null,`+
-				`"gpu":false,"why":"","state":"waiting","waiting_on":{"who":"manager","name":null},"decided_by":null,"decision_why":"",`+
+				`"why":"","state":"waiting","waiting_on":{"who":"manager","name":null},"decided_by":null,"decision_why":"",`+
 				`"result":null,"failure":null,"restarted":false,"keys_revoked":0,"created_at":"2026-11-01T12:00:00Z",`+
 				`"expires_at":"2026-11-02T12:00:00Z","done_at":null}`)
 		default:

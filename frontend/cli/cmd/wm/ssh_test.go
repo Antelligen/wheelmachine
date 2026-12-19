@@ -34,6 +34,15 @@ func TestSSHOpensAsRoot(t *testing.T) {
 	if h.api.TerminalQuery().Get("user") != "root" {
 		t.Fatalf("user: %v", h.api.TerminalQuery())
 	}
+	// --root=false asks for the machine's user; left out, it opens as the machine runs its terminals
+	h.wm("exit 0\n", "ssh", "--root=false", m.ID).must(t, 0)
+	if h.api.TerminalQuery().Get("user") != "user" {
+		t.Fatalf("user: %v", h.api.TerminalQuery())
+	}
+	h.wm("exit 0\n", "ssh", m.ID).must(t, 0)
+	if h.api.TerminalQuery().Has("user") {
+		t.Fatalf("user: %v", h.api.TerminalQuery())
+	}
 }
 
 func TestSSHNeedsAMachine(t *testing.T) {

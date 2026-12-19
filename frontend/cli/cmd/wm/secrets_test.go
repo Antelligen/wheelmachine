@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -158,6 +159,38 @@ func TestAMachineIsGivenSecretsByName(t *testing.T) {
 	h.wm("", "secrets", "rm", "--yes", "API_TOKEN").must(t, 1)
 	if carriedElsewhere(h, madeUpValue) {
 		t.Fatal("the value went somewhere but the body of the call that set it")
+	}
+}
+
+// A secret given to a deployment says so as the deployment's, never as a machine's: wm secrets ls in a column of its own -
+// the table as it always was where no deployment gets one - and wm secrets set after what it says of the machines.
+func TestASecretSaysTheDeploymentsGivenIt(t *testing.T) {
+	fastDeploy(t)
+	h := newHarness(t)
+	h.wm(madeUpValue, "secrets", "set", "API_TOKEN").must(t, 0)
+	h.wm("made-up-db", "secrets", "set", "DATABASE_URL").must(t, 0)
+	if r := h.wm("", "secrets", "ls").must(t, 0); strings.Contains(r.stdout, "DEPLOYMENTS") || !strings.HasPrefix(r.stdout, "NAME") {
+		t.Fatalf("%s", r.stdout)
+	}
+	h.wm("", "deploy", "https://github.com/acme/shop", "--name", "shop", "--secret", "DATABASE_URL").must(t, 0)
+	id := strings.TrimSpace(h.wm("", "deployments", "get", "shop", "-q").must(t, 0).stdout)
+	rows := lines(h.wm("", "secrets", "ls").must(t, 0).stdout)
+	if len(rows) != 3 || !regexp.MustCompile(`^NAME\s+MACHINES\s+DEPLOYMENTS\s+SENT ONLY TO\s+SET$`).MatchString(rows[0]) ||
+		!regexp.MustCompile(`^API_TOKEN\s+-\s+-\s+-\s+\S`).MatchString(rows[1]) ||
+		!regexp.MustCompile(`^DATABASE_URL\s+-\s+`+id+`\s+-\s+\S`).MatchString(rows[2]) {
+		t.Fatalf("%q", rows)
+	}
+	if r := h.wm("again", "secrets", "set", "DATABASE_URL").must(t, 0); !strings.Contains(r.stdout, "Set DATABASE_URL. No machine gets it yet") ||
+		!strings.Contains(r.stdout, "\nThe deployments given it: "+id+"\n") {
+		t.Fatalf("%q", r.stdout)
+	}
+	if r := h.wm("again", "secrets", "set", "DATABASE_URL", "-q").must(t, 0); r.stdout != "DATABASE_URL\n" {
+		t.Fatalf("%q", r.stdout)
+	}
+	var list []api.Secret
+	if r := h.wm("", "secrets", "ls", "--json").must(t, 0); json.Unmarshal([]byte(r.stdout), &list) != nil || len(list) != 2 ||
+		list[0].Deployments == nil || len(list[0].Deployments) != 0 || strings.Join(list[1].Deployments, ",") != id {
+		t.Fatalf("%s", r.stdout)
 	}
 }
 

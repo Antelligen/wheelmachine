@@ -16,10 +16,11 @@ import (
 )
 
 func (a *app) cp(ctx context.Context, args []string) error {
-	fset := a.flags("cp", "wm cp <file> <machine>:work/<path>   or   wm cp <machine>:home/<path> <file>",
-		"Copy a file to or from a machine, as a stream. In a machine, a path begins home/ (its home) or work/ (where "+
-			"commands start); a path ending in / is a folder, and the file keeps its name in it. - is standard input "+
-			"or output. On a terminal, the bytes copied and the speed are shown as it goes.")
+	fset := a.flags("cp", "wm cp [-r] <file> <machine>:work/<path>   or   wm cp [-r] <machine>:home/<path> <file>",
+		"Copy a file to or from a machine, as a stream; with -r, a folder and everything in it. In a machine, a path begins "+
+			"home/ (its home) or work/ (where commands start); a path ending in / is a folder, and what is copied keeps its name "+
+			"in it. - is standard input or output, for a file. On a terminal, the bytes copied and the speed are shown as it goes.")
+	folders := fset.Bool("r", false, "copy a folder, and everything in it")
 	words, err := parse(fset, args)
 	if err != nil {
 		return err
@@ -34,6 +35,10 @@ func (a *app) cp(ctx context.Context, args []string) error {
 		return usagef("one side is a file on this computer: copy through it, from one machine and then to the other")
 	case !srcRemote && !dstRemote:
 		return usagef("one side is a machine: <machine>:work/<path> or <machine>:home/<path>")
+	case *folders && dstRemote:
+		return a.uploadFolder(ctx, words[0], dstM, dstPath)
+	case *folders:
+		return a.downloadFolder(ctx, srcM, srcPath, words[1])
 	case dstRemote:
 		return a.upload(ctx, words[0], dstM, dstPath)
 	}
@@ -97,7 +102,7 @@ func (a *app) upload(ctx context.Context, local, machine, dst string) error {
 		return err
 	}
 	if st.IsDir() {
-		return usagef("%s is a folder: wm cp copies one file", local)
+		return usagef("%s is a folder: copy it with wm cp -r", local)
 	}
 	if folder(dst) {
 		dst = strings.TrimSuffix(dst, "/") + "/" + name
@@ -124,7 +129,7 @@ func (a *app) download(ctx context.Context, machine, src, local string) error {
 		return usagef("a path in a machine begins home/ or work/, not %q", src)
 	}
 	if folder(src) {
-		return usagef("name a file in the machine, not a folder: wm cp copies one file")
+		return usagef("name a file in the machine, not a folder - or copy the folder with wm cp -r")
 	}
 	toStdout := local == "-"
 	target := local

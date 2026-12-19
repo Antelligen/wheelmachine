@@ -109,7 +109,7 @@ func (a *app) projectsRename(ctx context.Context, args []string) error {
 
 func (a *app) projectsRemove(ctx context.Context, args []string) error {
 	fs := a.flags("projects rm", "wm projects rm <project>...", "Delete projects. Only an empty project can be deleted: delete "+
-		"its machines first.")
+		"its machines and its deployments first.")
 	words, err := parse(fs, args)
 	if err != nil {
 		return err

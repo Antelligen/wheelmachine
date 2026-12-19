@@ -56,7 +56,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 	}
 	for _, s := range scopes {
 		if s = scope(s); !slices.Contains(api.Scopes, s) {
-			return usagef("no scope %q: the scopes are machines:read, machines:write, machines:exec, gpus, projects:write, keys:write, secrets:write, folders:read, folders:write and all", s)
+			return usagef("no scope %q: the scopes are machines:read, machines:write, machines:exec, deployments:read, deployments:write, deployments:exec, databases:read, databases:write, databases:query, projects:write, keys:write, secrets:write, folders:read, folders:write and all", s)
 		}
 		if !slices.Contains(asked.Scopes, s) {
 			asked.Scopes = append(asked.Scopes, s)
@@ -282,6 +282,16 @@ func (a *app) me(ctx context.Context, args []string) error {
 	if me.Standing.Credit != nil {
 		d.line("credit", balanceMoney(*me.Standing.Credit, cur))
 	}
+	if p := me.Plan; p != nil {
+		// (said once plans are open: wm plan says all of it)
+		line := p.Name
+		if p.State != api.PlanActive {
+			line += ", " + p.State
+		} else if p.IncludedLeft != nil {
+			line += ", " + balanceMoney(*p.IncludedLeft, cur) + " of its usage left"
+		}
+		d.line("plan", line)
+	}
 	if me.Standing.Balance != nil {
 		d.line("balance", moneyIn(*me.Standing.Balance, cur)+" left this month")
 	} else {
@@ -328,8 +338,8 @@ func levelsOf(levels map[string]string) string {
 	return strings.Join(said, ", ")
 }
 
-// limitsOf says a person's own limits in an organisation, beside its own: each one they have, and whether they make
-// GPU machines - plainly "no limit of their own" when they have none.
+// limitsOf says a person's own limits in an organisation, beside its own: each one they have - plainly "no limit of
+// their own" when they have none.
 func limitsOf(l *api.PersonLimits) string {
 	if l == nil {
 		return "no limit of their own"
@@ -339,22 +349,22 @@ func limitsOf(l *api.PersonLimits) string {
 		held = append(held, "at most "+strconv.Itoa(*l.MaxMachines)+" machines")
 	}
 	if l.MaxVCPUs != nil {
-		held = append(held, "at most "+strconv.Itoa(*l.MaxVCPUs)+" CPUs at once")
+		held = append(held, "at most CPU "+strconv.Itoa(*l.MaxVCPUs)+"X at once")
 	}
 	if l.MonthCap != nil {
 		held = append(held, "at most "+moneyIn(*l.MonthCap, l.Currency)+" a month")
 	}
-	words := "no limit of their own"
-	if len(held) > 0 {
-		words = strings.Join(held, ", ")
+	if len(held) == 0 {
+		return "no limit of their own"
 	}
-	return words + "; GPU machines: " + yesNo(l.GPUs)
+	return strings.Join(held, ", ")
 }
 
 func (a *app) usageCmd(ctx context.Context, args []string) error {
-	fs := a.flags("usage", "wm usage [--month YYYY-MM] [--project <project>]", "Each machine's running time and cost in a month.")
+	fs := a.flags("usage", "wm usage [--month YYYY-MM] [--project <project>]", "Each machine's and each deployment's running time and "+
+		"cost in a month.")
 	month := fs.String("month", "", "the month, `YYYY-MM`; this month when left out")
-	project := fs.String("project", "", "only this project's machines")
+	project := fs.String("project", "", "only this project's machines and deployments")
 	words, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -388,12 +398,30 @@ func (a *app) usageCmd(ctx context.Context, args []string) error {
 		for _, l := range u.Machines {
 			fmt.Fprintln(a.stdout, l.Machine)
 		}
+		for _, l := range u.Deployments {
+			fmt.Fprintln(a.stdout, l.Deployment)
+		}
 		return nil
 	}
-	held := slices.ContainsFunc(u.Machines, func(l api.UsageLine) bool { return l.HeldBy != nil })
-	t := a.table(withColumn(held, 3, []string{"MACHINE", "NAME", "PROJECT", "RAN", "COST"}, "WHOSE")...)
+	held := slices.ContainsFunc(u.Machines, func(l api.UsageLine) bool { return l.HeldBy != nil }) ||
+		slices.ContainsFunc(u.Deployments, func(l api.DeploymentUsageLine) bool { return l.HeldBy != nil })
+	head := func(what string) []string {
+		return withColumn(held, 3, []string{what, "NAME", "PROJECT", "RAN", "COST"}, "WHOSE")
+	}
+	// (the deployments under a heading of their own, after the machines; theirs alone where no machine ran)
+	first := "MACHINE"
+	if len(u.Machines) == 0 && len(u.Deployments) > 0 {
+		first = "DEPLOYMENT"
+	}
+	t := a.table(head(first)...)
 	for _, l := range u.Machines {
 		t.row(withColumn(held, 3, []string{l.Machine, l.Name, l.Project, span(l.RunningSeconds), moneyIn(l.Amount, u.Currency)}, whoseOf(l.HeldBy))...)
+	}
+	if first == "MACHINE" && len(u.Deployments) > 0 {
+		t.row(head("DEPLOYMENT")...)
+	}
+	for _, l := range u.Deployments {
+		t.row(withColumn(held, 3, []string{l.Deployment, l.Name, l.Project, span(l.RunningSeconds), moneyIn(l.Amount, u.Currency)}, whoseOf(l.HeldBy))...)
 	}
 	t.row(withColumn(held, 3, []string{"total " + u.Month, "", "", "", moneyIn(u.Total, u.Currency)}, "")...)
 	if u.Folders != nil {
@@ -410,8 +438,8 @@ func (a *app) creditCmd(ctx context.Context, args []string) error {
 		return a.creditCurrency(ctx, args[1:])
 	}
 	fs := a.flags("credit", "wm credit [--limit <n>] [--all]",
-		"The account's credit, and its latest entries: credit put in, and machines' running time taken from it - one "+
-			"entry a machine a day - in the account's currency. Your own account gets 5 of it in free credit once ($5, "+
+		"The account's credit, and its latest entries: credit put in, and the running time of machines and deployments taken "+
+			"from it - one entry each a day - in the account's currency. Your own account gets 5 of it in free credit once ($5, "+
 			"£5 or €5) - signed up with Google, once you link a GitHub account - and a new organisation none; at zero the "+
 			"account's machines are paused until the balance is above zero (wm credit buy). In an organisation the credit "+
 			"is the organisation's, read by its owners, admins and billing. wm credit currency changes the currency "+
@@ -489,7 +517,16 @@ func (a *app) creditCmd(ctx context.Context, args []string) error {
 		d.line("free credit", line)
 	}
 	if credit.Buy.Open {
-		d.line("buy credit", "wm credit buy <"+amountsOf(credit.Buy.Amounts)+">, or on the dashboard's Billing page")
+		line := "wm credit buy <" + amountsOf(credit.Buy.Amounts, credit.Buy.Other) + ">, or on the dashboard's Billing page"
+		if o := credit.Buy.Other; o != nil && o.Raise != nil {
+			// (a new account's payments of the other amount, and when they buy more)
+			when := strconv.Itoa(o.Raise.AfterDays) + " days after a purchase is paid"
+			if o.Raise.At != nil {
+				when = "from " + o.Raise.At.UTC().Format("2006-01-02")
+			}
+			line += "; up to " + strconv.FormatInt(o.Raise.Max, 10) + " " + when
+		}
+		d.line("buy credit", line)
 	} else {
 		d.line("buy credit", "not open just now")
 	}
@@ -497,20 +534,16 @@ func (a *app) creditCmd(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Fprintln(a.stdout)
-	t := a.table("WHEN (UTC)", "WHAT", "MACHINE", "AMOUNT")
+	// (a deployment's running time in a column of its own, where there is one: a deployment is no machine)
+	deployments := slices.ContainsFunc(entries, func(e api.CreditEntry) bool { return e.Deployment != nil })
+	t := a.table(withColumn(deployments, 3, []string{"WHEN (UTC)", "WHAT", "MACHINE", "AMOUNT"}, "DEPLOYMENT")...)
 	for _, e := range entries {
 		when := e.At.UTC().Format("2006-01-02 15:04")
 		if e.Kind == api.EntryMachineTime || e.Kind == api.EntryFolders {
 			when = e.At.UTC().Format("2006-01-02")
 		}
-		machine := "-"
-		if e.Machine != nil {
-			machine = *e.Machine
-			if e.MachineName != nil && *e.MachineName != "" {
-				machine = *e.MachineName
-			}
-		}
-		t.row(when, e.Reason, machine, signedMoney(e.Amount, cur))
+		t.row(withColumn(deployments, 3, []string{when, e.Reason, nameOr(e.MachineName, e.Machine), signedMoney(e.Amount, cur)},
+			nameOr(e.DeploymentName, e.Deployment))...)
 	}
 	if err := t.flush(); err != nil {
 		return err
@@ -521,11 +554,23 @@ func (a *app) creditCmd(ctx context.Context, args []string) error {
 	return nil
 }
 
+// nameOr is what a credit entry is of: its name, else its id; "" (a "-" in a table) for none.
+func nameOr(name, id *string) string {
+	if name != nil && *name != "" {
+		return *name
+	}
+	if id == nil {
+		return ""
+	}
+	return *id
+}
+
 // creditBuy starts a checkout to buy credit, and prints where to pay it: the dashboard's Billing page, which opens
 // Paddle's checkout on it for a person signed in there. Nothing is charged until it is paid.
 func (a *app) creditBuy(ctx context.Context, args []string) error {
-	fs := a.flags("credit buy", "wm credit buy <10|25|50|100>",
-		"Buy credit for the account: 10, 25, 50 or 100 of its currency (wm credit says which). It prints a link to pay it in Paddle's checkout, on the "+
+	fs := a.flags("credit buy", "wm credit buy <amount>",
+		"Buy credit for the account: 10, 25, 50 or 100 of its currency (wm credit says which) - or, where wm credit says so, any whole amount "+
+			"from 10 to 25,000 in one payment. It prints a link to pay it in Paddle's checkout, on the "+
 			"dashboard's Billing page - open it in a browser signed in to the dashboard, in this account. Paddle takes "+
 			"the payment, adds any sales tax or VAT, and e-mails you the receipt and tax invoice; the credit is there once "+
 			"Paddle says the payment is complete. A link is paid once, within a day: for any other payment of it we ask "+
@@ -534,12 +579,13 @@ func (a *app) creditBuy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := count(words, 1, 1, "the amount: 10, 25, 50 or 100"); err != nil {
+	if err := count(words, 1, 1, "the amount: 10, 25, 50 or 100, or a whole amount from 10 to 25,000 where wm credit says so"); err != nil {
 		return err
 	}
-	amount, err := strconv.Atoi(strings.TrimLeft(words[0], "$£€"))
-	if err != nil || (amount != 10 && amount != 25 && amount != 50 && amount != 100) {
-		return usagef("the amount is 10, 25, 50 or 100")
+	// (a whole number, as "$25", "1,234" or "25000": which of them the account buys, the API says)
+	amount, err := strconv.Atoi(strings.ReplaceAll(strings.TrimLeft(words[0], "$£€"), ",", ""))
+	if err != nil || amount < 10 || amount > 25000 {
+		return usagef("the amount is 10, 25, 50 or 100 - or, where wm credit says so, a whole amount from 10 to 25,000")
 	}
 	c, err := a.client()
 	if err != nil {
@@ -623,13 +669,22 @@ func (a *app) creditCurrency(ctx context.Context, args []string) error {
 	return d.flush()
 }
 
-// amountsOf is the amounts credit is bought in, as wm credit buy takes them: 10|25|50|100.
-func amountsOf(amounts []int64) string {
+// amountsOf is the amounts credit is bought in, as wm credit buy takes them: 10|25|50|100 - and, with the other amount,
+// any whole amount within it: "10 to 25000", or "10|25|50|100, or 20 to 25000" should it leave out one of the four.
+func amountsOf(amounts []int64, other *api.CreditOther) string {
 	out := make([]string, 0, len(amounts))
+	within := other != nil
 	for _, v := range amounts {
 		out = append(out, strconv.FormatInt(v, 10))
+		within = within && v >= other.Min && v <= other.Max
 	}
-	return strings.Join(out, "|")
+	switch {
+	case other == nil:
+		return strings.Join(out, "|")
+	case within:
+		return strconv.FormatInt(other.Min, 10) + " to " + strconv.FormatInt(other.Max, 10)
+	}
+	return strings.Join(out, "|") + ", or " + strconv.FormatInt(other.Min, 10) + " to " + strconv.FormatInt(other.Max, 10)
 }
 
 // signedMoney is an amount with its sign: +$5.00 put in, -£0.0400 taken.

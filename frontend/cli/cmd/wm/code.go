@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ const codeHelp = `Usage: wm code [command]
   (none)                                      the code hosts connected, and the repositories your teams are given
   connect github                              where to install Wheelmachine's GitHub App (open it signed in to Wheelmachine)
   connect gitlab <token> [address]            connect a GitLab group by its access token (address: https://gitlab.com)
+  connect bitbucket                           where to connect Bitbucket (on the dashboard, signed in: one approval)
   disconnect <connection>                     take a connection away, with every repository given of it
   repos <connection>                          the repositories a connection reaches
   grant <team> <connection> <repo> <read|write>   give a team a repository, to read or to push too
@@ -22,16 +24,20 @@ const codeHelp = `Usage: wm code [command]
 
 A machine reaches its team's repositories with plain git (git clone https://github.com/acme/api.git) and never holds
 a token. A fetch works only for a repository its team may read, and a push only for one it may write.
-Owners and admins connect GitHub and GitLab; a team's full managers, owners and admins give it repositories.
+Owners and admins connect GitHub, GitLab and Bitbucket; a team's full managers, owners and admins give it repositories.
+Bitbucket's repositories are given to read: Wheelmachine pushes nothing to Bitbucket.
 
 wm machines repos <machine> says what one machine reaches; wm machines pull-request opens a pull request from it.
-`
+` + codeModeHelp
 
-// wm code: code access - the GitHub and GitLab an account connects, and the repositories its teams are given.
+// wm code: code access - the GitHub, GitLab and Bitbucket an account connects, and the repositories its teams are given.
 func (a *app) codeCmd(ctx context.Context, args []string) error {
 	if len(args) > 0 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
 		fmt.Fprint(a.stdout, codeHelp)
 		return nil
+	}
+	if len(args) > 0 && codeModeWords[args[0]] {
+		return a.codeModeCmd(ctx, args)
 	}
 	fs := a.flags("code", "wm code [command]", "The code hosts connected, and the repositories your teams are given.")
 	words, err := parse(fs, args)
@@ -100,7 +106,19 @@ func (a *app) codeCmd(ctx context.Context, args []string) error {
 			fmt.Fprintf(a.stdout, "connected %s (%s): %s\n", cn.Name, cn.Host, cn.ID)
 			return nil
 		}
-		return usagef("%s", "wm code connect github | wm code connect gitlab <token> [address]")
+		if len(words) == 2 && words[1] == "bitbucket" {
+			// (approved on Bitbucket in the browser that set out, signed in to the dashboard: a key cannot take that way)
+			code, err := c.Code(ctx)
+			if err != nil {
+				return err
+			}
+			if !code.Bitbucket {
+				return errors.New("Bitbucket can't be connected yet: it opens later")
+			}
+			fmt.Fprintln(a.stdout, "connect Bitbucket signed in to the dashboard, on its Code page: https://app.wheelmachine.ai/code")
+			return nil
+		}
+		return usagef("%s", "wm code connect github | wm code connect gitlab <token> [address] | wm code connect bitbucket")
 	case "disconnect":
 		if len(words) != 2 {
 			return usagef("%s", "wm code disconnect <connection>")
@@ -145,8 +163,8 @@ func (a *app) codeCmd(ctx context.Context, args []string) error {
 
 // wm machines repos: the repositories a machine reaches, and whether a push will go.
 func (a *app) machinesRepos(ctx context.Context, args []string) error {
-	fs := a.flags("machines repos", "wm machines repos <machine>", "The GitHub and GitLab repositories a machine reaches now, each to read or to "+
-		"push too, and whether a push will go: its holder's own account linked there. The branches no machine pushes to are said below them.")
+	fs := a.flags("machines repos", "wm machines repos <machine>", "The GitHub, GitLab and Bitbucket repositories a machine reaches now, each to read "+
+		"or to push too, and whether a push will go: its holder's own account linked there. The branches no machine pushes to are said below them.")
 	words, err := parse(fs, args)
 	if err != nil {
 		return err

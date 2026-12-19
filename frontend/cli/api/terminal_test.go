@@ -19,6 +19,7 @@ import (
 // query it was asked with.
 type terminalEcho struct {
 	srv   *httptest.Server
+	path  string
 	query string
 	sizes []string
 }
@@ -34,7 +35,7 @@ func newTerminalEcho(t *testing.T) *terminalEcho {
 			w.WriteHeader(400)
 			return
 		}
-		e.query = r.URL.RawQuery
+		e.path, e.query = r.URL.Path, r.URL.RawQuery
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			t.Error(err)
@@ -166,6 +167,29 @@ func TestOpenTerminalCarriesEverythingAndEnds(t *testing.T) {
 	}
 	if len(e.sizes) == 0 || !strings.Contains(e.sizes[0], `"cols":120`) {
 		t.Fatalf("resizes: %v", e.sizes)
+	}
+}
+
+// A deployment's terminal is asked at its project's service, by its instance's number, its command run there; never as a machine's.
+func TestOpenServiceTerminalAsksItsProjectsServiceByItsInstance(t *testing.T) {
+	e := newTerminalEcho(t)
+	c, _ := newTestClient(t, e.srv.URL)
+	term, err := c.OpenServiceTerminal(context.Background(), "dpj_1", "dep_1", ServiceTerminalOptions{Instance: 2, Cols: 90, Rows: 20,
+		Command: []string{"ls", "-la"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	if out, err := term.Receive(); err != nil || string(out) != "$ " {
+		t.Fatalf("banner %q %v", out, err)
+	}
+	q, _ := url.ParseQuery(e.query)
+	if e.path != "/v1/deploy/projects/dpj_1/services/dep_1/terminal" || q.Get("instance") != "2" || q.Get("cols") != "90" || q.Has("user") ||
+		strings.Join(q["cmd"], " ") != "ls -la" {
+		t.Fatalf("asked %s for %s", e.path, e.query)
+	}
+	if _, err := c.OpenServiceTerminal(context.Background(), "dpj_1", "../m_1", ServiceTerminalOptions{}); err == nil {
+		t.Fatal("a deployment that is not one must be refused")
 	}
 }
 

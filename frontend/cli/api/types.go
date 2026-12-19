@@ -30,17 +30,34 @@ const (
 	ScopeMachinesRead  = "cloud:machines:read"
 	ScopeMachinesWrite = "cloud:machines:write"
 	ScopeMachinesExec  = "cloud:machines:exec"
-	ScopeGPUs          = "cloud:gpus"
-	ScopeProjectsWrite = "cloud:projects:write"
-	ScopeKeysWrite     = "cloud:keys:write"
-	ScopeSecretsWrite  = "cloud:secrets:write" // set and delete secrets, and give them to machines
-	ScopeFoldersRead   = "cloud:folders:read"  // see folders and download what is in them
-	ScopeFoldersWrite  = "cloud:folders:write" // change what is in folders, and make team folders
+	// make, pause and delete machines, and see them: what an agent may do with a person's machines, nothing inside them
+	ScopeMachinesLifecycle = "cloud:machines:lifecycle"
+	// make sandboxes of machines and use those sandboxes - alone, held without the three before it - and apply their changes
+	ScopeSandboxes      = "cloud:sandboxes"
+	ScopeSandboxesApply = "cloud:sandboxes:apply"
+	ScopeProjectsWrite  = "cloud:projects:write"
+	ScopeKeysWrite      = "cloud:keys:write"
+	ScopeSecretsWrite   = "cloud:secrets:write" // set and delete secrets, and give them to machines
+	ScopeCI             = "cloud:ci"            // run a repository's checks and read their results and logs
+	ScopeCDRead         = "cloud:cd:read"       // see what is live where
+	ScopeFoldersRead    = "cloud:folders:read"  // see folders and download what is in them
+	ScopeFoldersWrite   = "cloud:folders:write" // change what is in folders, and make team folders
+
+	// see deployments, deploy and change them, and run commands in them: Deploy's own, which reach no machine
+	ScopeDeploymentsRead  = "cloud:deployments:read"
+	ScopeDeploymentsWrite = "cloud:deployments:write"
+	ScopeDeploymentsExec  = "cloud:deployments:exec"
+
+	// see databases and read them, make and change them, and run any SQL in them: Wheelbase's own, which reach no machine
+	ScopeDatabasesRead  = "cloud:databases:read"
+	ScopeDatabasesWrite = "cloud:databases:write"
+	ScopeDatabasesQuery = "cloud:databases:query"
 )
 
 // Scopes lists every scope.
-var Scopes = []string{ScopeAll, ScopeMachinesRead, ScopeMachinesWrite, ScopeMachinesExec, ScopeGPUs, ScopeProjectsWrite, ScopeKeysWrite,
-	ScopeSecretsWrite, ScopeFoldersRead, ScopeFoldersWrite}
+var Scopes = []string{ScopeAll, ScopeMachinesRead, ScopeMachinesWrite, ScopeMachinesExec, ScopeMachinesLifecycle, ScopeSandboxes, ScopeSandboxesApply,
+	ScopeProjectsWrite, ScopeKeysWrite, ScopeSecretsWrite, ScopeFoldersRead, ScopeFoldersWrite, ScopeCI, ScopeCDRead, ScopeDeploymentsRead,
+	ScopeDeploymentsWrite, ScopeDeploymentsExec, ScopeDatabasesRead, ScopeDatabasesWrite, ScopeDatabasesQuery}
 
 // Page is one page of a list. Next is where the page after it begins (give it as `after`); nil when there is none.
 type Page[T any] struct {
@@ -89,6 +106,8 @@ type Me struct {
 	// Levels is, in an organisation, the person's level in each team they manage, by its project (LevelApprover,
 	// LevelManager or LevelFull); empty otherwise.
 	Levels map[string]string `json:"levels,omitempty"`
+	// Plan is the account's plan in short, once plans are open (PlansOpen); nil until then, and for an account with none.
+	Plan *PlanBrief `json:"plan,omitempty"`
 }
 
 // A team manager's levels: an approver sees the team's members' machines, watches their screens and decides the team's
@@ -125,7 +144,6 @@ type Person struct {
 type PersonLimits struct {
 	MaxMachines *int   `json:"max_machines"` // the machines they may hold
 	MaxVCPUs    *int   `json:"max_vcpus"`    // the CPUs their machines may run at once
-	GPUs        bool   `json:"gpus"`         // whether they may make GPU machines
 	Currency    string `json:"currency"`     // the organisation's, which MonthCap is in
 	// what their machines may come to in a month, in the organisation's currency
 	MonthCap *float64 `json:"month_cap"`
@@ -254,13 +272,15 @@ type Machine struct {
 	// in a person's own account.
 	HeldBy         *HeldBy           `json:"held_by"`
 	State          string            `json:"state"`
-	GPU            *GpuRef           `json:"gpu"`
 	Size           *Size             `json:"size"`
 	Location       *Location         `json:"location"`        // where it runs now
-	CPUs           *int              `json:"cpus"`            // its CPUs, 2, 4 or 8; nil for a GPU machine
-	MemoryGB       *float64          `json:"memory_gb"`       // 2 GB for each CPU; nil for a GPU machine
+	CPUs           *int              `json:"cpus"`            // its CPU as a multiple, 1, 2, 4 or 8; nil where its size is not known
+	MemoryGB       *float64          `json:"memory_gb"`       // its size's memory; nil where its size is not known
+	SizeID         *string           `json:"size_id"`         // its size's ID in Sizes: "ultra-2x-4gb"; nil where its size is not known
+	Kind           *string           `json:"kind"`            // its size's kind, "ultra" or "standard"; nil where its size is not known
 	SleepWhenIdle  bool              `json:"sleep_when_idle"` // it pauses by itself once idle: nothing reached it, its programs quiet
 	IdleAfterS     *int              `json:"idle_after_s"`    // the idle seconds before it does; nil when it never pauses by itself
+	Root           bool              `json:"root"`            // its commands and terminals run as root unless one asks for its user
 	Labels         map[string]string `json:"labels"`
 	Secrets        []string          `json:"secrets"`      // the names of the secrets its commands get, never their values
 	AIKeys         []string          `json:"ai_keys"`      // the account's AI keys that reach it, by name: on every machine
@@ -268,13 +288,17 @@ type Machine struct {
 	FilesSealed    bool              `json:"files_sealed"` // its files in storage are encrypted
 	RunningSeconds float64           `json:"running_seconds"`
 	DiskBytes      int64             `json:"disk_bytes,omitempty"`
-	CPUCores       float64           `json:"cpu_cores,omitempty"`
-	MemoryBytes    int64             `json:"memory_bytes,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
-	LastUsedAt     *time.Time        `json:"last_used_at"`
-	ReadyMS        *float64          `json:"ready_ms,omitempty"` // how long making it ready took, when this answer did
-	Failure        string            `json:"failure,omitempty"`  // why it never came up, when its state is failed
-	PauseReason    *PauseReason      `json:"pause_reason"`       // why it is paused, while a limit holds it so; nil otherwise
+	// Disk is the disk as the machine itself sees it - DiskBytes is the file the machine's host keeps for it - and Warning
+	// says so in words when it is nearly full. Only a single machine's answer has them.
+	Disk        *Disk        `json:"disk,omitempty"`
+	Warning     string       `json:"warning,omitempty"`
+	CPUCores    float64      `json:"cpu_cores,omitempty"`
+	MemoryBytes int64        `json:"memory_bytes,omitempty"`
+	CreatedAt   time.Time    `json:"created_at"`
+	LastUsedAt  *time.Time   `json:"last_used_at"`
+	ReadyMS     *float64     `json:"ready_ms,omitempty"` // how long making it ready took, when this answer did
+	Failure     string       `json:"failure,omitempty"`  // why it never came up, when its state is failed
+	PauseReason *PauseReason `json:"pause_reason"`       // why it is paused, while a limit holds it so; nil otherwise
 	// GivenBy is, in an organisation, who handed it off to the person who holds it, forked it or made it for them: they
 	// watch it and may take it back. Nil when nobody did.
 	GivenBy *PersonName `json:"given_by"`
@@ -282,6 +306,9 @@ type Machine struct {
 	Type *string `json:"type"`
 	// PutAwayAfterS is how long nobody may use it before it is archived; nil for no time of its own.
 	PutAwayAfterS *int `json:"put_away_after_s"`
+	// Sandbox is, for an agent's sandbox (CreateSandbox), the machine it was made from, who works in it and what it is
+	// doing; nil for every other machine.
+	Sandbox *SandboxOf `json:"sandbox"`
 }
 
 // MachineType is one of a team's kinds of machine, saved by its organisation's owners and admins: what a machine made
@@ -291,8 +318,7 @@ type MachineType struct {
 	Object        string   `json:"object"`
 	Project       string   `json:"project"`
 	Name          string   `json:"name"`
-	CPUs          *int     `json:"cpus"` // nil for a GPU machine
-	GPU           *string  `json:"gpu"`
+	CPUs          *int     `json:"cpus"` // nil for a type from before that says none, which makes no machine until it is given one
 	Apps          []string `json:"apps"` // the apps it has on; nil: those a new machine has on
 	Network       Network  `json:"network"`
 	SleepWhenIdle bool     `json:"sleep_when_idle"`
@@ -363,13 +389,6 @@ type PauseReason struct {
 	Limit *LimitHit `json:"limit"`
 }
 
-type GpuRef struct {
-	ID       string `json:"id"`
-	Model    string `json:"model,omitempty"`
-	Count    int    `json:"count,omitempty"`
-	MemoryGB int    `json:"memory_gb,omitempty"`
-}
-
 type Size struct {
 	CPUs     float64 `json:"cpus"`
 	MemoryGB float64 `json:"memory_gb"`
@@ -386,8 +405,8 @@ type MachineCreate struct {
 	Name    string            `json:"name,omitempty"`
 	Project string            `json:"project,omitempty"` // the account's first project when left out
 	Region  string            `json:"region,omitempty"`  // a Region's id, to run near
-	GPU     string            `json:"gpu,omitempty"`     // a GpuOffer's id; needs the cloud:gpus scope
-	CPUs    int               `json:"cpus,omitempty"`    // 2, 4 or 8 with 2 GB each; 0: the API's 2. Not with GPU
+	CPUs    int               `json:"cpus,omitempty"`    // 1, 2, 4 or 8, Ultra with 2 GB each; 0: the API's 2
+	Size    string            `json:"size,omitempty"`    // its size by its ID in Sizes ("standard-8x-2gb"), in place of CPUs
 	Labels  map[string]string `json:"labels,omitempty"`
 	Secrets []string          `json:"secrets,omitempty"` // secrets its commands get; needs cloud:secrets:write
 	Network *Network          `json:"network,omitempty"` // what it may reach on the internet (open when left out)
@@ -402,6 +421,9 @@ type MachineCreate struct {
 	Type string `json:"type,omitempty"`
 	// Desktop turns its desktop on behind the answer, so that its screen is ready for a first picture.
 	Desktop bool `json:"desktop,omitempty"`
+	// Root runs its commands and terminals as root, unless one asks for its user (ExecRequest.User "user"); without it they
+	// run as its user unless they ask for root. Its user has sudo with no password either way.
+	Root bool `json:"root,omitempty"`
 	// WaitS is how long the API waits for the machine to run before answering it is still starting (202); nil
 	// leaves it to the API (60 seconds).
 	WaitS *float64 `json:"wait_s,omitempty"`
@@ -447,9 +469,11 @@ type MachineFork struct {
 	// Backup makes the fork from one of the machine's backups - its id, or "latest" for its newest - starting afresh
 	// from its files as they were then; left out, the fork is of the machine as it is now.
 	Backup string `json:"backup,omitempty"`
-	// CPUs is, with Backup only, the fork's CPUs: 2, 4 or 8, with 2 GB each; 0: the original's. A fork of the
-	// machine as it is now carries what is in its memory, so it is always the original's size. Not for a GPU machine.
+	// CPUs is, with Backup only, the fork's CPUs: 1, 2, 4 or 8, Ultra with 2 GB each - or Size, its size by its ID in
+	// Sizes; neither: the original's. A fork of the machine as it is now carries what is in its memory, so it is always the
+	// original's size.
 	CPUs  int      `json:"cpus,omitempty"`
+	Size  string   `json:"size,omitempty"`
 	WaitS *float64 `json:"wait_s,omitempty"`
 
 	IdempotencyKey string `json:"-"`
@@ -473,12 +497,14 @@ type BackupList struct {
 
 // ExecRequest is a command to run in a machine: Command (the words, no shell) or Shell (a line for sh -lc), not both.
 type ExecRequest struct {
-	Command      []string          `json:"command,omitempty"`
-	Shell        string            `json:"shell,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	Cwd          string            `json:"cwd,omitempty"`  // where it starts; the work folder when left out
-	User         string            `json:"user,omitempty"` // "user" (the default) or "root", inside the machine only
-	BinaryOutput bool              `json:"binary_output,omitempty"`
+	Command []string          `json:"command,omitempty"`
+	Shell   string            `json:"shell,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Cwd     string            `json:"cwd,omitempty"` // where it starts; the work folder when left out
+	// User is "user" or "root", inside the machine only; empty, as the machine runs its commands: as root on a machine
+	// made with Root, else as its user.
+	User         string `json:"user,omitempty"`
+	BinaryOutput bool   `json:"binary_output,omitempty"`
 }
 
 // ExecResult is how a command ended and what it wrote. Stdout is in StdoutBase64 when binary output was asked for.
@@ -491,6 +517,17 @@ type ExecResult struct {
 	// Truncated says the output was too long to come back whole: cut, past 8 MiB of a stream or as little as 5 MiB of one that is
 	// mostly <, >, & or control characters, or left out when it could not be brought back. ExitCode is the command's either way.
 	Truncated bool `json:"truncated"`
+	// Checks says how the machine's checkouts kept checking stand (wm ci run --keep-checking): the newest run of each.
+	Checks []CICheck `json:"checks,omitempty"`
+	// Disk is the machine's disk as the machine itself sees it, and Warning says so in words when it is nearly full.
+	Disk    *Disk  `json:"disk,omitempty"`
+	Warning string `json:"warning,omitempty"`
+}
+
+// Disk is what is used of a machine's disk and how big it is, in bytes, as the machine itself sees it.
+type Disk struct {
+	UsedBytes uint64 `json:"used_bytes"`
+	SizeBytes uint64 `json:"size_bytes"`
 }
 
 // MachineMetrics is what a machine used, a point a step from the time asked for on. A point a minute is kept, for
@@ -517,12 +554,13 @@ type MetricsPoint struct {
 	NetTxBps         *float64  `json:"net_tx_bps"`
 }
 
-// Secret is a secret as the API shows it: its name, the machines given it, how it is kept and when it was set - never
-// its value, which the API does not show again once it is set.
+// Secret is a secret as the API shows it: its name, the machines and the deployments given it, how it is kept and when
+// it was set - never its value, which the API does not show again once it is set.
 type Secret struct {
-	Object   string   `json:"object"`
-	Name     string   `json:"name"`
-	Machines []string `json:"machines"` // the machines that name it, that the key in use can see
+	Object      string   `json:"object"`
+	Name        string   `json:"name"`
+	Machines    []string `json:"machines"`    // the machines that name it, that the key in use can see
+	Deployments []string `json:"deployments"` // the deployments whose app and commands get it, that the key in use can see
 	// Outside is set when it is kept outside the machines: its value never enters one: it is added on the way out,
 	// only to requests going to its hosts. Nil for an ordinary secret.
 	Outside *Outside `json:"outside"`
@@ -630,19 +668,23 @@ type PortLink struct {
 //
 // Link, with ExpiresAt and AccessS, comes in the answer to turning a web app on and to LinkApp: it lets one browser
 // into the app's address once, within five minutes, landing on its page. Token comes in the answer to turning on an
-// app that has one of its own, such as an agent's gateway. Each is shown in that answer only.
+// app that has one of its own, such as an agent's gateway. Each is shown in that answer only. Bytes is, for an AI app, how
+// much of the machine's disk it takes, or would take once added, where the machine says it.
 type App struct {
 	Object    string     `json:"object"`
 	Machine   string     `json:"machine"`
 	Name      string     `json:"name"`
 	Title     string     `json:"title"`
 	Kind      string     `json:"kind"`
+	Logo      *string    `json:"logo"` // a link to the app's logo; nil where it has none
 	On        *bool      `json:"on"`
 	Running   *bool      `json:"running"`
 	Port      *int       `json:"port"`    // where it listens inside the machine, when that is said
 	Path      *string    `json:"path"`    // a web app's own page on its address
 	URL       *string    `json:"url"`     // a web app's private address
 	Command   *string    `json:"command"` // what an agent's session runs, or what to type in the terminal for a terminal agent
+	Added     bool       `json:"added"`   // whether it is in the machine: an AI app is added when it is wanted, any other always is
+	Bytes     *int64     `json:"bytes,omitempty"`
 	Link      string     `json:"link,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	AccessS   int        `json:"access_s,omitempty"`
@@ -657,6 +699,65 @@ type App struct {
 	Model        *string  `json:"model,omitempty"`
 	ModelBy      *string  `json:"model_by,omitempty"`
 	ModelChanged *bool    `json:"model_changed,omitempty"`
+}
+
+// UnmarshalJSON reads an app as the API answers it. An API from before the AI apps were added when they are wanted does not
+// say `added`, and every app it names is in the machine: so it is read as added.
+func (p *App) UnmarshalJSON(raw []byte) error {
+	type plain App
+	said := plain{Added: true}
+	if err := json.Unmarshal(raw, &said); err != nil {
+		return err
+	}
+	*p = App(said)
+	return nil
+}
+
+// MachinePermission is a key's or a connected agent's leave on a machine: "apps", to add and remove its AI apps.
+type MachinePermission struct {
+	Object     string           `json:"object"`
+	Machine    string           `json:"machine"`
+	Holder     PermissionHolder `json:"holder"`
+	Permission string           `json:"permission"`
+	GivenBy    *string          `json:"given_by"` // in an organisation, who gave it; nil for the account's own person
+	GivenAt    time.Time        `json:"given_at"`
+}
+
+// PermissionHolder is the key (kind "key") or the connected agent (kind "connected_agent") a leave is given to.
+type PermissionHolder struct {
+	ID   string  `json:"id"`
+	Kind string  `json:"kind"`
+	Name string  `json:"name"`
+	Logo *string `json:"logo"`
+}
+
+// AppChange is an AI app an agent added to a person's machine (Change "added"), or removed from it ("removed"), which its
+// person can undo for 24 hours.
+type AppChange struct {
+	Object    string       `json:"object"`
+	ID        string       `json:"id"`
+	Machine   string       `json:"machine"`
+	App       string       `json:"app"`
+	Title     string       `json:"title"`
+	Change    string       `json:"change"`
+	Agent     SandboxAgent `json:"agent"`
+	Summary   string       `json:"summary"`
+	CanUndo   bool         `json:"can_undo"`
+	UndoUntil time.Time    `json:"undo_until"`
+	UndoneAt  *time.Time   `json:"undone_at"`
+	CreatedAt time.Time    `json:"created_at"`
+}
+
+// AccountApp is an app as the list for new machines shows it: whether it comes on in the machines the account makes from now on.
+// Default is true for what every new machine comes with, which is not turned on or off.
+type AccountApp struct {
+	Object  string  `json:"object"`
+	Name    string  `json:"name"`
+	Title   string  `json:"title"`
+	Kind    string  `json:"kind"`
+	Logo    *string `json:"logo"`
+	On      bool    `json:"on"`
+	Default bool    `json:"default"`
 }
 
 // Model is a model one of the account's AI keys can use, as its provider lists it: its id is its provider and the provider's
@@ -812,34 +913,81 @@ type Region struct {
 	Country string `json:"country"`
 }
 
-// GpuList is the GPUs on offer now. ForSale is false while GPU machines are not open to every account yet.
-type GpuList struct {
-	Object   string     `json:"object"`
-	Currency string     `json:"currency"` // the account's, which each offer's PricePerHour is in
-	ForSale  bool       `json:"for_sale"`
-	Data     []GpuOffer `json:"data"`
+// SizeList is GET /v1/sizes: each size a machine comes in (Data), the sizes of Wheelflow's own CI machines (CI), and what a
+// deployment of each size comes to (Deploy) - in Currency, the account's. A size that cannot be made yet is listed with the
+// rest, and says why.
+type SizeList struct {
+	Object   string        `json:"object"`
+	Currency string        `json:"currency"`
+	Data     []MachineSize `json:"data"`
+	// the sizes of Wheelflow's own CI machines - a repository's worker, its runs' copies and its CD's machines - made for CI and
+	// CD alone, never a machine's size: Available where a repository may be set to it (CIRepoUpdate's CPUs)
+	CI     []MachineSize `json:"ci"`
+	Deploy []DeployPrice `json:"deploy"`
+	// whether a deployment may be made from an image, or built from its Dockerfile, yet: they are shown before they open
+	DeployImages *DeployImagesState `json:"deploy_images"`
+	// whether a project can be put on GitHub yet (PutDeployProjectOnGitHub): shown before it opens
+	DeployGitHub *DeployImagesState `json:"deploy_github"`
+	// whether a deployment may have TCP ports yet: shown before they open
+	DeployTCP *DeployTCPState `json:"deploy_tcp"`
 }
 
-type GpuOffer struct {
-	ID              string    `json:"id"`
-	Model           string    `json:"model"`
-	Count           int       `json:"count"`
-	MemoryGB        int       `json:"memory_gb"`
-	CPUs            int       `json:"cpus,omitempty"`
-	RAMGB           float64   `json:"ram_gb,omitempty"`
-	DiskGB          float64   `json:"disk_gb,omitempty"`
-	Location        *Location `json:"location,omitempty"`
-	Currency        string    `json:"currency"`
-	PricePerHour    float64   `json:"price_per_hour"`     // an hour of it, in the account's currency
-	PricePerHourUSD float64   `json:"price_per_hour_usd"` // an hour of it, in US dollars: the price list's own
-	Interruptible   bool      `json:"interruptible"`      // can be interrupted at any time; cheaper for it
-	Available       bool      `json:"available"`
+// The kinds a size comes in: Standard and Ultra.
+const (
+	SizeStandard = "standard"
+	SizeUltra    = "ultra"
+)
+
+// MachineSize is a size a machine comes in, by its ID - "ultra-2x-4gb" is Ultra, CPU 2X, 4 GB,
+// "standard-8x-2gb" Standard, CPU 8X, 2 GB - and what an hour of it running comes to - what its time is counted at - and a
+// month of it, 730 hours, never charged by itself (nil at a size the price list does not price). CPUs is its CPU as a
+// multiple, 2 for CPU 2X, set for Standard too. One that cannot be made yet is listed with the rest: Available is false, and OpensLater says why.
+type MachineSize struct {
+	CPUs             *int     `json:"cpus"`
+	MemoryGB         float64  `json:"memory_gb"`
+	Size             string   `json:"size"`
+	Kind             string   `json:"kind"`
+	Currency         string   `json:"currency"`
+	PricePerHour     float64  `json:"price_per_hour"`
+	PricePerHourUSD  float64  `json:"price_per_hour_usd"`
+	PricePerMonth    *float64 `json:"price_per_month"`
+	PricePerMonthUSD *float64 `json:"price_per_month_usd"`
+	Available        bool     `json:"available"`
+	OpensLater       *string  `json:"opens_later"`
+}
+
+// DeployPrice is what a deployment of a size comes to: an hour of it, to the millionth, counted by the second as it runs; a
+// month by the hour, to compare, never sold; and whether it can be deployed now, and if not, why it opens later. VCPUs is its
+// CPU as a multiple (2 for CPU 2X), and MemoryGB may be under a GB: 0.25 is 256 MB.
+type DeployPrice struct {
+	Size       string  `json:"size"`
+	VCPUs      *int    `json:"vcpus"`
+	MemoryGB   float64 `json:"memory_gb"`
+	Kind       string  `json:"kind"`
+	Hour       float64 `json:"hour"`
+	Month      float64 `json:"month"`
+	Available  bool    `json:"available"`
+	OpensLater *string `json:"opens_later"`
+}
+
+// DeployImagesState says whether a deployment may be made from an image, or built from its code's Dockerfile, yet: Open
+// once it may; until then OpensLater says so, and each is refused.
+type DeployImagesState struct {
+	Open       bool    `json:"open"`
+	OpensLater *string `json:"opens_later"`
+}
+
+// DeployTCPState says whether a deployment may have TCP ports yet: Open once it may; until then OpensLater says so in the
+// words to show beside them ("Opens later"), and an add is refused.
+type DeployTCPState struct {
+	Open       bool    `json:"open"`
+	OpensLater *string `json:"opens_later"`
 }
 
 // LimitHit is the limit that stopped a call: Wheelmachine's for the account ("wheelmachine"), the account's own
 // ("account"), a team's budget ("team") or a person's own ("person"); of what - what was spent this month ("month_usd"
 // in an account counted in dollars, "month" in one counted in pounds or euros, in Currency), machines held, CPUs at
-// once, GPU machines - at what and how much is used (nil when the caller is not shown them), when a limit for the month
+// once - at what and how much is used (nil when the caller is not shown them), when a limit for the month
 // lifts, and who can raise it.
 type LimitHit struct {
 	Scope    string     `json:"scope"`
@@ -863,6 +1011,9 @@ type UsageLimits struct {
 	People        []PersonLimit `json:"people"`
 	Yours         []LimitNear   `json:"yours"`
 	Passed        []LimitPassed `json:"passed"`
+	// Plan is the account's plan in short, with its spending limit to those who watch its money, once plans are open
+	// (PlansOpen); nil until then, and for an account with none.
+	Plan *PlanBrief `json:"plan,omitempty"`
 }
 
 // AccountLimit is the account's own limit for the month and Wheelmachine's under it: the lower holds (InForceAmount),
@@ -918,7 +1069,6 @@ type PersonLimit struct {
 	Percent     *int       `json:"percent"`
 	MaxMachines *int       `json:"max_machines"`
 	MaxVCPUs    *int       `json:"max_vcpus"`
-	GPUs        bool       `json:"gpus"`
 	ChangedBy   []string   `json:"changed_by"`
 	YouChange   bool       `json:"you_change"`
 }
@@ -943,15 +1093,17 @@ type LimitPassed struct {
 	At      time.Time `json:"at"`
 }
 
-// Usage is each machine's running time and cost in a month: in the account's currency at Wheelmachine's rate now, and
-// in US dollars as it is counted (the `*USD` fields).
+// Usage is each machine's and each deployment's running time and cost in a month: in the account's currency at
+// Wheelmachine's rate now, and in US dollars as it is counted (the `*USD` fields). Total is the machines' and the
+// deployments' together.
 type Usage struct {
-	Object   string      `json:"object"`
-	Month    string      `json:"month"`
-	Currency string      `json:"currency"`
-	Total    float64     `json:"total"`
-	TotalUSD float64     `json:"total_usd"`
-	Machines []UsageLine `json:"machines"`
+	Object      string                `json:"object"`
+	Month       string                `json:"month"`
+	Currency    string                `json:"currency"`
+	Total       float64               `json:"total"`
+	TotalUSD    float64               `json:"total_usd"`
+	Machines    []UsageLine           `json:"machines"`
+	Deployments []DeploymentUsageLine `json:"deployments"`
 	// what the account's folders came to in the month: to those who watch its money, nil to anyone else
 	Folders    *float64 `json:"folders,omitempty"`
 	FoldersUSD *float64 `json:"folders_usd,omitempty"`
@@ -964,6 +1116,22 @@ type UsageLine struct {
 	// MadeBy is, in an organisation, the person who made the machine; nil in a person's own account.
 	MadeBy *string `json:"made_by"`
 	// HeldBy is, in an organisation, whose machine it is; nil in a person's own account.
+	HeldBy         *HeldBy `json:"held_by"`
+	RunningSeconds float64 `json:"running_seconds"`
+	Amount         float64 `json:"amount"`
+	USD            float64 `json:"usd"`
+}
+
+// DeploymentUsageLine is a deployment's running time and cost in the month: a machine's line, with the deployment in
+// place of the machine, and the deploy project it is a service of.
+type DeploymentUsageLine struct {
+	Deployment    string  `json:"deployment"`
+	Name          string  `json:"name,omitempty"` // the deployment's name
+	Project       string  `json:"project,omitempty"`
+	DeployProject *string `json:"deploy_project"` // nil for one in no deploy project
+	// MadeBy is, in an organisation, the person who made the deployment; nil in a person's own account.
+	MadeBy *string `json:"made_by"`
+	// HeldBy is, in an organisation, whose deployment it is; nil in a person's own account.
 	HeldBy         *HeldBy `json:"held_by"`
 	RunningSeconds float64 `json:"running_seconds"`
 	Amount         float64 `json:"amount"`

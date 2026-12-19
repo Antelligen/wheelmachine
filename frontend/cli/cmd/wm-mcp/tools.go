@@ -11,11 +11,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"wheelmachine/frontend/cli/api"
@@ -75,7 +77,12 @@ func define[A any](name, title, description string, schema json.RawMessage, ann 
 					return nil, err
 				}
 			}
-			return do(ctx, c, &a)
+			out, err := do(ctx, c, &a)
+			// (a call of Deploy's that an agent's rules make wait for approval is answered, not failed: tools_deploy.go)
+			if held, ok := heldAnswer(ctx, c, err); ok {
+				return held, nil
+			}
+			return out, err
 		}}
 }
 
@@ -102,18 +109,51 @@ const (
 	pAccess  = `"access_s":{"type":"integer","minimum":60,"maximum":3600,"default":1800,"description":"How long the browser that opens the link may reach the app, in seconds."}`
 	pScale   = `"scale":{"type":"number","minimum":0.125,"maximum":1,"default":0.5,"description":"How far the picture is drawn down: 1, or one over a whole number up to 8. The desktop is 2880 x 1800 pixels, so 0.5 gives 1440 x 900."}`
 	pNetwork = `"network":{"type":"object","additionalProperties":false,"required":["internet"],"properties":{"internet":{"type":"string","enum":["open","closed","allowed"],"description":"open (the whole internet), closed (no internet in or out and no name lookups: a public port answers only as a private one), or allowed (only what allow lists). Whatever it is, your team's repositories and folders still work where given."},"allow":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":253},"description":"For allowed only: domain names (exact, or a leading *. for every name under it) for HTTP and HTTPS, and IPv4/IPv6 ranges (CIDRs) for other ports."}},"description":"What it may reach on the internet."}`
+	pRun     = `"run":{"type":"string","pattern":"^run_[0-9a-z]{26}$","description":"The run's id (run_...), as run_code answered it."}`
+	pSandbox = `"sandbox":{"type":"string","minLength":1,"description":"The sandbox's id (m_...), as create_sandbox gave it, or its name."}`
 )
 
-// tools is every tool, as tools.json holds them; offered is those tools/list gives.
+// A sandbox's machine, or none: one made from the template.
+const pMachineOrTemplate = `"machine":{"type":"string","minLength":1,"description":"The machine's id (m_...) or its name; left out, the template: a new machine with no machine first."}`
+
+// A link's (download_link, upload_link): a file's path, or a folder's - home and work themselves among them - the folder's
+// archive, and how long until it runs out.
+const (
+	pLinkPath = `"path":{"type":"string","maxLength":1024,"pattern":"^(home|work)(/|$)","description":"A path in the machine: home/... (its home) or work/... (where commands start); with archive, home or work itself too."}`
+	pArchive  = `"archive":{"type":"string","enum":["tar","tar.gz"],"description":"A folder, as one archive of this form."}`
+	pExpires  = `"expires_in_s":{"type":"integer","minimum":60,"maximum":3600,"default":900,"description":"How long until the link runs out, in seconds."}`
+	// a job's (start_job, get_job, stop_job)
+	pJob = `"job":{"type":"string","pattern":"^job_[0-9a-z]{26}$","description":"The job's id (job_...), as start_job answered it."}`
+)
+
+// tools is every tool, as tools.json holds them; offered is those tools/list gives - CI's among them while CI is open to the key
+// this server runs with (server.askCI) - and a team's databases' before CI's where they are open to the key's account
+// (server.go databasesOpenTo).
 func tools() []tool {
-	return append(baseTools(), deployTools()...)
+	return slices.Concat(baseTools(), deployTools(), databaseTools(), ciTools())
+}
+
+// What wm-mcp never lists, whatever key it runs with (the owner, 2026-11-28): an agent creates, pauses and deletes a person's
+// machines and never reaches inside them, and works in its own sandboxes. What starts, stops, forks, backs up, gives secrets to
+// or sets the network of a machine of theirs is the console's, `wm`'s and the API's, with a key of their own.
+var heldOut = map[string]bool{
+	"start_machine": true, "stop_machine": true, "fork_machine": true, "backup_machine": true, "list_backups": true,
+	"list_secrets": true, "give_secrets": true, "set_network": true,
 }
 
 func offered() []tool {
+	all := baseTools()
 	if deployListed {
-		return tools()
+		all = append(all, deployTools()...)
 	}
-	return baseTools()
+	all = append(all, ciTools()...)
+	out := all[:0:0]
+	for _, t := range all {
+		if !heldOut[t.Name] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // Whether tools/list gives Deploy's tools. (A variable for the tests of what they do; never set elsewhere.)
@@ -143,50 +183,94 @@ func baseTools() []tool {
 		define("create_machine", "Make a machine",
 			"Make a machine and answer with it once it runs, usually in about a second; every argument may be left "+
 				"out. If that takes longer than wait_s, it is answered with "+
-				"state starting: follow it with get_machine. A GPU machine can take minutes: it is answered "+
-				"so within about a second; one that never comes up says state failed, and failure says why. It is charged by "+
+				"state starting: follow it with get_machine. One that never comes up says state failed, and failure says why. It is charged by "+
 				"the second while it runs, and pauses by itself "+
 				"once it is idle - nothing has reached it for idle_after_s and its programs have been quiet as long, so work "+
 				"left running in the background keeps it going; with sleep_when_idle false it never pauses by itself.",
 			object(nil, pName,
 				`"project":{"type":"string","description":"Its project: an id (prj_...) or a name; the account's first when left out."}`,
 				`"region":{"type":"string","description":"A region id from list_regions to run near."}`,
-				`"gpu":{"type":"string","description":"A GPU id from list_gpus; needs a key with the cloud:gpus scope."}`,
-				`"cpus":{"type":"integer","enum":[2,4,8],"default":2,"description":"Its CPUs, with 2 GB of memory each; not with gpu, whose size comes with it."}`,
+				`"size":{"type":"string","enum":["ultra-1x-2gb","ultra-2x-4gb","ultra-4x-8gb","ultra-8x-16gb","standard-8x-2gb","standard-8x-4gb"],"description":"Its size by its ID in list_sizes, at that size's price: Ultra CPU 1X to 8X with 2 GB for each, or Standard CPU 8X with 2 or 4 GB; in place of cpus."}`,
+				`"cpus":{"type":"integer","enum":[1,2,4,8],"default":2,"description":"Its CPU size, Ultra: 1 for CPU 1X with 2 GB, 2 for CPU 2X with 4 GB, 4 for CPU 4X with 8 GB, 8 for CPU 8X with 16 GB. Or say size."}`,
 				pLabels,
 				`"sleep_when_idle":{"type":"boolean","default":true,"description":"False: it never pauses by itself, and runs (charged) until it is paused or stopped."}`,
 				`"idle_after_s":{"type":"integer","minimum":1800,"maximum":86400,"default":1800,"description":"How long it must be idle before it pauses by itself: 1800 (30 minutes, the least) to 86400."}`,
 				`"desktop":{"type":"boolean","default":false,"description":"Turn its desktop on behind the answer, so that a first take_screenshot finds it ready. It is off otherwise, and its first start can take up to a minute."}`,
+				`"root":{"type":"boolean","default":false,"description":"Run its commands and terminals as root unless one asks for its user (run_command with root false). Its user has sudo either way."}`,
 				pSecrets, pNetwork, pWaitS),
 			makes, createMachine),
 		define("get_machine", "Get a machine",
-			"One machine as it is now: its state, size, location, labels and running time.",
+			"One machine as it is now: its state, size, location, labels and running time, and its disk as the machine sees "+
+				"it (disk: used_bytes and size_bytes), with a warning when it is 85% full or more.",
 			object([]string{"machine"}, pMachine), reads, getMachine),
 		define("run_command", "Run a command",
 			"Run a command in a machine and answer with its exit_code, stdout and stderr. Give command (the program and its "+
 				"arguments, run without a shell) or shell (a line for sh -lc, with pipes and redirections), not both. A paused "+
-				"machine is woken for it. A command may run 10 minutes: start longer work in the background and read its "+
-				"output from a file. A non-zero exit_code is the command's own answer, not an error. Long output is cut, and "+
+				"machine is woken for it. A command may run 10 minutes: use start_job for anything longer than 10 "+
+				"minutes. The answer carries disk (used_bytes and size_bytes, as the machine sees it), and a warning when it is 85% "+
+				"full or more. A non-zero exit_code is the command's own answer, not an error. Long output is cut, and "+
 				"truncated says so: write big output to a file and read the part you need.",
 			object([]string{"machine"}, pMachine,
 				`"command":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":4096,"description":"The program and its arguments, such as [\"python3\", \"-c\", \"print(2+2)\"]."}`,
 				`"shell":{"type":"string","minLength":1,"maxLength":131072,"description":"A line of shell, such as \"ls -la | wc -l\"."}`,
 				`"cwd":{"type":"string","description":"Where it starts, an absolute path; the work folder when left out."}`,
 				`"env":{"type":"object","maxProperties":256,"additionalProperties":{"type":"string"},"description":"Environment variables for it."}`,
-				`"root":{"type":"boolean","default":false,"description":"Run it as root, inside the machine only."}`,
+				`"root":{"type":"boolean","description":"true runs it as root and false as the machine's user, inside the machine only; left out, it runs as the machine runs its commands: as root on a machine made with root, else as its user."}`,
 				`"max_output_bytes":{"type":"integer","minimum":1024,"maximum":8388608,"default":65536,"description":"The most of each of stdout and stderr given back."}`),
 			runsAnything, runCommand),
 		define("read_file", "Read a file",
-			"Read a file in a machine. Text comes as it is (encoding text); any other bytes come as base64 (encoding "+
-				"base64). At most max_bytes are given back, and truncated says when the file holds more.",
+			"Read a file in a machine; a paused machine is woken for it. Text comes as it is (encoding text); any other bytes "+
+				"come as base64 (encoding base64). At most max_bytes are given back, and truncated says when the file holds more. "+
+				"Use download_link for a binary or large file.",
 			object([]string{"machine", "path"}, pMachine, pPath,
 				`"max_bytes":{"type":"integer","minimum":1,"maximum":8388608,"default":1048576,"description":"The most bytes given back."}`),
 			reads, readFile),
 		define("write_file", "Write a file",
-			"Write text to a file in a machine, making the folders on the way; a file already there is replaced.",
+			"Write text to a file in a machine, making the folders on the way; a file already there is replaced. A paused "+
+				"machine is woken for it. Use upload_link for a binary or large file.",
 			object([]string{"machine", "path", "content"}, pMachine, pPath,
 				`"content":{"type":"string","description":"The file's text, whole."}`),
 			destroys, writeFile),
+		define("download_link", "Link to download a file",
+			"A link that downloads a file of a machine - or, with archive, a folder as one archive - once, with no key, before "+
+				"expires_in_s runs out. Run the answer's command on the computer the file is for: its bytes go straight there, never "+
+				"through these words. A paused machine is woken when the link is used. read_file is for text you read.",
+			object([]string{"machine", "path"}, pMachine, pLinkPath, pArchive, pExpires),
+			annotations{ReadOnlyHint: true}, downloadLink),
+		define("upload_link", "Link to upload a file",
+			"A link that uploads one file into a machine at path, replacing one there - or, with archive, a tar or tar.gz "+
+				"archive unpacked into the folder at path - once, with no key, before expires_in_s runs out: at most 5 GiB, its "+
+				"length known as it starts. Run the answer's command where the file is, its name in place of FILE. write_file is for "+
+				"text you write. A paused machine is woken when the link is used.",
+			object([]string{"machine", "path"}, pMachine, pLinkPath, pArchive, pExpires),
+			annotations{DestructiveHint: true}, uploadLink),
+		define("start_job", "Start a job",
+			"Start a long command in a machine and leave it running there: it has no time limit, and goes on when this call ends. "+
+				"Give command (the program and its arguments, run without a shell) or shell (a line for sh -lc), not both. It "+
+				"answers at once with the job: follow it with get_job, and end it with stop_job. What it writes, stdout "+
+				"and stderr together, goes to its log in the machine.",
+			object([]string{"machine"}, pMachine,
+				`"command":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":4096,"description":"The program and its arguments, such as [\"python3\", \"train.py\"]."}`,
+				`"shell":{"type":"string","minLength":1,"maxLength":131072,"description":"A line of shell, such as \"make all > build.log\"."}`,
+				`"cwd":{"type":"string","description":"Where it starts, an absolute path; the work folder when left out."}`,
+				`"env":{"type":"object","maxProperties":256,"additionalProperties":{"type":"string"},"description":"Environment variables for it."}`),
+			runsAnything, startJob),
+		define("get_job", "Get a job",
+			"How a job stands - running; exited, with its exit_code; stopped; or lost, when its machine stopped under it - and "+
+				"its log from offset, as text: read on from next_offset. A negative offset counts from the log's end. Without "+
+				"job, the machine's jobs, the newest first. Give wait_s to be answered when the job ends, with its exit_code and the "+
+				"end of its log, rather than asking again and again; it answers with the job still running when wait_s runs out. "+
+				"The answer carries disk, and a warning when the machine's disk is 85% full or more.",
+			object([]string{"machine"}, pMachine, pJob,
+				`"offset":{"type":"integer","default":0,"description":"Where in its log to read from, in bytes; below 0, from its end."}`,
+				`"max_bytes":{"type":"integer","minimum":1,"maximum":1048576,"default":65536,"description":"The most of its log given back."}`,
+				`"wait_s":{"type":"number","minimum":0,"maximum":600,"default":0,"description":"How long to wait for the job to end before answering, in seconds. It answers as soon as the job ends; with no offset, its log is then the last part of it."}`),
+			reads, getJob),
+		define("stop_job", "Stop a job",
+			"Stop a job and everything it started: it is asked to end, and made to after 5 seconds. A job that has ended is "+
+				"answered as it is.",
+			object([]string{"machine", "job"}, pMachine, pJob),
+			destroys, stopJob),
 		define("pause_machine", "Pause a machine",
 			"Pause a machine with its memory kept: nothing runs and no running time is charged. start_machine brings it back where it was.",
 			object([]string{"machine"}, pMachine), changes, pauseMachine),
@@ -207,7 +291,8 @@ func baseTools() []tool {
 				"saying what it waits for; the fork is made, named, labelled and sized as asked, once it is approved.",
 			object([]string{"machine"}, pMachine, pName, pLabels,
 				`"backup":{"type":"string","minLength":1,"description":"One of the machine's backups to make the fork from: its id (list_backups), or latest for its newest. Left out, the fork is of the machine as it is now."}`,
-				`"cpus":{"type":"integer","enum":[2,4,8],"description":"Only with backup: the fork's CPUs, with 2 GB of memory each; the original's when left out. A fork of the machine as it is now is always the original's size. Not for a GPU machine, whose size comes with its GPU."}`,
+				`"size":{"type":"string","enum":["ultra-1x-2gb","ultra-2x-4gb","ultra-4x-8gb","ultra-8x-16gb","standard-8x-2gb","standard-8x-4gb"],"description":"Only with backup: the fork's size by its ID in list_sizes; the original's when left out (and without cpus). A fork of the machine as it is now is always the original's size."}`,
+				`"cpus":{"type":"integer","enum":[1,2,4,8],"description":"Only with backup: the fork's CPUs, Ultra with 2 GB of memory each; the original's when left out. Or say size. A fork of the machine as it is now is always the original's size."}`,
 				pWaitS),
 			makes, forkMachine),
 		define("backup_machine", "Back up a machine",
@@ -223,19 +308,24 @@ func baseTools() []tool {
 				`"limit":{"type":"integer","minimum":1,"maximum":200,"default":100,"description":"The most backups given."}`),
 			reads, listBackups),
 		define("delete_machine", "Delete a machine",
-			"Delete a machine, all its files and its backups, for good: this cannot be undone.",
+			"Delete a machine. For a person's machine, it is kept for 24 hours, stored, and its person can restore it in that time - say so "+
+				"to them, with when (restorable_until): you cannot restore it, and nothing is asked first. A machine that cannot be stored "+
+				"for the day is not deleted, and the answer says why. Your own sandbox is deleted for good, with its files and backups.",
 			object([]string{"machine"}, pMachine), destroys, deleteMachine),
-		define("list_gpus", "List GPUs",
-			"GPUs on offer now: id, model, memory, where, price an hour (in the account's currency, and in US dollars) and whether one is free. for_sale is false while GPU "+
-				"machines are not open to every account. Give an id to create_machine as gpu.",
-			object(nil), reads, listGPUs),
 		define("list_regions", "List regions",
 			"Places you can ask a machine to run in; give an id to create_machine as region. A machine says where it "+
 				"actually runs in its location.",
 			object(nil), reads, listRegions),
+		define("list_sizes", "List sizes",
+			"The sizes, each by its ID with what an hour of it comes to, and a month of 730 hours, in the account's currency: "+
+				"Machines' under data - give an ID to create_machine or fork_machine as size - and Deploy's under deploy - give one "+
+				"to deploy_app or deploy_service as size - and Wheelflow's own CI machines' under ci, made for CI and CD alone: a "+
+				"repository's worker and its runs' copies, set with setup_ci or set_ci as cpus, never a machine's size. Each list "+
+				"is its own product's, at its own prices. One that cannot be had yet says available false, and why in opens_later.",
+			object(nil), reads, listSizes),
 		define("list_secrets", "List secrets",
-			"The account's secrets by name, each with the machines given it - never a value: values are set by a person "+
-				"(wm secrets set, or the API), never through these tools. A machine's commands get each secret it was given "+
+			"The account's secrets by name, each with the machines and the deployments given it - never a value: values are set "+
+				"by a person (wm secrets set, or the API), never through these tools. A machine's commands get each secret it was given "+
 				"as an environment variable of that name; a variable given to run_command in env wins over a secret of the "+
 				"same name. One kept outside the machines (outside) holds only a placeholder in a machine, and its value is "+
 				"sent to outside.hosts alone. An AI key - outside.preset set, such as ANTHROPIC_API_KEY or OPENAI_API_KEY - "+
@@ -261,21 +351,40 @@ func baseTools() []tool {
 			"The apps a machine carries and whether each is on: web apps (a desktop, a code editor, an agent's own page) "+
 				"reached at the machine's private web address for their port, services reached from inside the machine "+
 				"(a model server at its own address there), and agents that each keep a session of their own in the "+
-				"machine's terminal. An agent with keys_changed true began its session before the machine's AI keys changed: "+
-				"turning it off and on again starts it with them, in a new session. A new machine runs them by default, but "+
-				"the desktop and Gemini CLI, which stay off until turned on; the code editor is always on. Answers "+
+				"machine's terminal. Each has a logo (a link). An agent with keys_changed true began its session before the machine's AI keys changed: "+
+				"turning it off and on again starts it with them, in a new session. A new machine has the desktop, the local cloud and the "+
+				"code editor on; the AI apps and Ollama are not in it (added false, with their size in bytes) until turned on - for the "+
+				"account's new machines with set_new_machine_app, or for this one; the code editor is always on. Answers "+
 				`{"object":"list","data":[app...]}.`,
 			object([]string{"machine"}, pMachine), reads, listApps),
 		define("turn_app_on", "Turn an app on",
-			"Turn an app on; it may take up to a minute. A web app answers a link that lets one browser into its private address once, within five "+
+			"Turn an app on. An AI app or Ollama that is not in the machine (added false) is added first: it may take up to three minutes "+
+				"in all. A web app answers a link that lets one browser into its private address once, within five "+
 				"minutes, landing on its page: give it to the person, and do not keep it. An app with a token of its own "+
-				"answers it this once, in token. Each call makes a new link.",
+				"answers it this once, in token. Each call makes a new link. In a person's machine, not a sandbox, you add and remove "+
+				"the AI apps alone, and only with the leave its person gives on the machine's Apps page; the person can undo each "+
+				"for 24 hours.",
 			object([]string{"machine", "app"}, pMachine, pApp, pAccess), makes, turnAppOn),
 		define("turn_app_off", "Turn an app off",
-			"Turn an app off, which frees the machine's memory. A web app's address is closed with it when it was opened "+
+			"Turn an app off, which frees the machine's memory. An AI app or Ollama is taken out of the machine (added false), its "+
+				"own settings kept for when it is added again. A web app's address is closed with it when it was opened "+
 				"for the app and is still private; an agent's session ends. The code editor (editor) is always on: turning "+
 				"it off is refused (conflict).",
 			object([]string{"machine", "app"}, pMachine, pApp), changes, turnAppOff),
+		define("list_new_machine_apps", "List the apps new machines come with",
+			"Every app, each with its logo and whether it is on in the machines the account makes from now on. A new machine comes with "+
+				"the agent tools, the local cloud, the screen, the code editor and Docker (default true), and with the AI apps (Codex, "+
+				"Gemini CLI, Qwen Code, Aider, Goose, Hermes Agent and OpenClaw) and Ollama off until they are turned on with "+
+				"set_new_machine_app. Machines already made keep their apps. Answers "+
+				`{"object":"list","data":[account_app...]}.`,
+			object(nil), reads, listNewMachineApps),
+		define("set_new_machine_app", "Turn an app on or off in new machines",
+			"Turn an AI app, or Ollama, on or off in the machines the account makes from now on, once each runs; machines already made "+
+				"keep their apps (turn_app_on and turn_app_off change one machine's). What every new machine comes with is not turned "+
+				"on or off here (conflict). In an organisation, an owner's or an admin's to set. Answers with the app.",
+			object([]string{"app", "on"}, pApp,
+				`"on":{"type":"boolean","description":"true to have it on in new machines, false to have it off."}`),
+			changes, setNewMachineApp),
 		define("show_app", "Show an app on the machine's screen",
 			"Open an app on the machine's own desktop - its window, signed in where it signs in - so a person who "+
 				"watches the machine's screen in the dashboard sees it there, with nothing to open or approve. It may "+
@@ -319,7 +428,7 @@ func baseTools() []tool {
 				`"settle_ms":{"type":"integer","minimum":0,"maximum":10000,"default":500,"description":"How long to wait before that picture, so that the screen has caught up."}`),
 			runsAnything, useScreen),
 		define("list_repositories", "List a machine's repositories",
-			"The GitHub and GitLab repositories a machine reaches now: each one's access, read or write; linked, whether the "+
+			"The GitHub, GitLab and Bitbucket repositories a machine reaches now: each one's access, read or write; linked, whether the "+
 				"person who holds the machine has linked their own account there; and can_push, whether a push will go, which on a company's "+
 				"own GitLab needs no link. protected_branches are the branches no machine pushes to. A machine reaches them whatever its "+
 				"internet.",
@@ -344,6 +453,147 @@ func baseTools() []tool {
 		define("whoami", "Who am I",
 			"The account and API key in use: the key's scopes and projects, and whether the account can spend.",
 			object(nil), reads, whoami),
+		define("get_rules", "Read the rules agents work under",
+			"What each product lets agents do in this account, before acting: for each product this key reaches, what each thing does, "+
+				"the scope it asks, and whether an agent does it alone, asks a person first (ask) or never - and on Deploy the rules your "+
+				"person set, in the dashboard's words (Alone, Ask me, Never). A product the key does not reach is listed with reached false, "+
+				"and nothing more.",
+			object(nil), reads, getRules),
+		define("list_workspaces", "List workspaces",
+			"Where the key's person works: their own account and each organisation they are in, with their role in each and how "+
+				"many people an organisation has. A key works in the one it was made in alone (key_works_here); a key made in an "+
+				"organisation lists that one alone, as what else its person is in is theirs to see. Answers "+
+				`{"object":"list","data":[workspace...],"next":null}.`,
+			object(nil), reads, listWorkspaces),
+		// a machine's sandboxes, for an agent to work in apart from it (tools_sandboxes.go)
+		define("create_sandbox", "Make a sandbox",
+			"Make a sandbox for an agent to work in. With no machine, a new one from the template, in one call - nothing of any "+
+				"machine in it, and nothing to apply its changes to (secrets and copy are left out). Of a machine: "+
+				"a fork of it, ready in a few seconds, with its files and - where "+
+				"that is quick - its programs as they are now; none of its secrets unless secrets is true, and the machine's internet "+
+				"unless network says otherwise. copy says how: auto, the default, copies its programs too when that is quick, and only "+
+				"its files when that would hold a large or busy machine still for long; live always copies its programs, however long "+
+				"it takes; files never does. The answer says which it was (copy) and how, in one line (how). Its id is a machine's: "+
+				"give it as machine to run_command, read_file and write_file, and work there freely. Then sandbox_changes shows what "+
+				"changed, and apply_sandbox copies the changes into the machine and deletes the sandbox; delete_sandbox throws them "+
+				"away. save_sandbox and rewind_sandbox go back to an earlier point. It is charged for what it uses while it runs, by "+
+				"the second: its memory, 256 MB at the least, and its processor time - never more an hour than its size. A sandbox nothing is "+
+				"done in for 24 hours is deleted; in the last hour before, its answers carry deletes_at, and keep_sandbox gives it 24 "+
+				"hours more. It answers within wait_s: the sandbox; or, still being made, its id with state starting - it goes on "+
+				"being made, list_sandboxes shows it, and it runs once ready; or an error saying why and when to try again - never no "+
+				"answer.",
+			object(nil, pMachineOrTemplate,
+				`"name":{"type":"string","maxLength":80,"description":"Its name; the machine's with -sandbox after it when left out."}`,
+				`"agent":{"type":"string","maxLength":40,"description":"Who works in it, as people know it, such as codex: the dashboard shows its mark beside the sandbox."}`,
+				`"doing":{"type":"string","maxLength":120,"description":"What it is doing, in a few words, shown beside the sandbox."}`,
+				`"secrets":{"type":"boolean","default":false,"description":"Give it the machine's secrets too; it gets none of them otherwise."}`,
+				`"copy":{"type":"string","enum":["auto","files","live"],"default":"auto","description":"How it is made: auto copies its programs too when that is quick, and only its files when that would hold a large or busy machine still for long; live always copies its programs, however long it takes; files copies only its files, ready in about a second."}`,
+				`"root":{"type":"boolean","description":"Run its commands and terminals as root unless one asks for its user; as the machine's run when left out, and as its user for one from the template."}`,
+				`"disk_gb":{"type":"integer","minimum":20,"maximum":100,"description":"Its disk in GB: at least a machine's (20) and at most 100; the machine's when left out."}`,
+				pNetwork, pWaitS),
+			makes, createSandbox),
+		define("list_sandboxes", "List a machine's sandboxes",
+			"A machine's sandboxes not yet applied or deleted, newest first, each with who works in it and what it is doing; "+
+				"with no machine, those made from the template. "+
+				`Answers {"object":"list","data":[sandbox...]}.`,
+			object(nil, pMachineOrTemplate), reads, listSandboxes),
+		define("sandbox_changes", "See a sandbox's changes",
+			"What changed in a sandbox since it was made: each git repository in its work folder - its files changed, committed "+
+				"or not, its new commits and, unless diff is false, the lines changed, as git shows them - and the files changed "+
+				"outside any repository. Ignored files, and folders of installed packages and caches, are left out. Read it before "+
+				"apply_sandbox. A paused sandbox is woken for it.",
+			object([]string{"sandbox"}, pSandbox,
+				`"diff":{"type":"boolean","default":true,"description":"false to leave out the lines changed: each repository's diff is then empty."}`),
+			reads, sandboxChanges),
+		define("apply_sandbox", "Apply a sandbox's changes",
+			"Copy a sandbox's changes into the machine it was made from at once, all of it or none, then delete the sandbox unless "+
+				"keep is true. Text the machine changed meanwhile in other places is merged. Where the same lines clash, or a file "+
+				"that is not text was changed on both sides, nothing lands, and the sandbox is brought up to date at once, as "+
+				"update_sandbox does: the machine's other files come in and the clashing lines are marked. The answer (state conflicts) "+
+				"gives, in clash, each clashing file with its path, why, each clashing region (its line in the file as it now stands, the "+
+				"sandbox's lines and the machine's) and the machine's own change to the file as a diff, then the files that came in, and "+
+				"in message and clash.next the one next step: fix the marked lines, then apply_sandbox again - no call of update_sandbox "+
+				"or read of the whole file is needed. Commits made in the "+
+				"sandbox arrive as commits: on the branch sandbox/<name> of the machine's repository, and the machine's own branch "+
+				"is taken up to them when it had not moved. The answer's message says in one line what happened; the machine's "+
+				"person can undo an applied sandbox for 24 hours, which is not a tool of yours. With dry_run, nothing is written "+
+				"and the answer says what would be (state checked). on_conflict and choose settle clashes for callers of before: "+
+				"leave them out.",
+			object([]string{"sandbox"}, pSandbox,
+				`"on_conflict":{"type":"string","enum":["stop","machine","sandbox","both"],"default":"stop","description":"What a clash comes to. stop: nothing lands. machine: the machine's file stays as it is. sandbox: the sandbox's is written over it. both: a text file gets both sides between conflict markers, as git writes them; any other keeps the machine's, with the sandbox's beside it as <name>.sandbox."}`,
+				`"choose":{"type":"object","maxProperties":10000,"additionalProperties":{"type":"string","enum":["machine","sandbox","both"]},"description":"By a file's path, as the answer lists it: what its clash comes to, before on_conflict."}`,
+				`"dry_run":{"type":"boolean","default":false,"description":"Write nothing; answer what would be done."}`,
+				`"keep":{"type":"boolean","default":false,"description":"Keep the sandbox once applied."}`),
+			runsAnything, applySandbox),
+		define("update_sandbox", "Update a sandbox from its machine",
+			"Bring the machine's latest files into a sandbox, merged with the sandbox's own changes, and set the sandbox's start to "+
+				"that point, so that sandbox_changes and apply_sandbox tell only your own work on top of them. Where the same lines "+
+				"clash they are marked in the file as git marks them (<<<<<<< sandbox, =======, >>>>>>> machine) and listed in "+
+				"clashes with why, each clashing region and the machine's own change to the file: fix those files in the sandbox, then apply_sandbox again. Text changed in other places is merged. "+
+				"Say clean true with nothing in clashes: there was no clash. The machine's own commits do not come into the sandbox. "+
+				"Use it when apply_sandbox says files clashed, or before a long piece of work is applied.",
+			object([]string{"sandbox"}, pSandbox),
+			changes, updateSandbox),
+		define("save_sandbox", "Save a sandbox",
+			"Save a sandbox as it is now - its memory and its files, its programs running - as a point to go back to with "+
+				"rewind_sandbox. It stands still for a few milliseconds. Answers the save, with the id to give rewind_sandbox.",
+			object([]string{"sandbox"}, pSandbox), makes, saveSandbox),
+		define("list_sandbox_saves", "List a sandbox's saves",
+			"A sandbox's saves, oldest first. One with before_rewind true was made by a rewind, just before it: rewind to it to "+
+				`undo that rewind. Answers {"object":"list","data":[save...]}.`,
+			object([]string{"sandbox"}, pSandbox), reads, listSandboxSaves),
+		define("rewind_sandbox", "Rewind a sandbox",
+			"Rewind a sandbox to one of its saves: its memory and its files go back to the save, its programs carrying on from "+
+				"there. It is saved first, as it stands (before, in the answer): rewind to that save to undo it.",
+			object([]string{"sandbox", "save"}, pSandbox,
+				`"save":{"type":"string","minLength":1,"description":"The save's id, as save_sandbox or list_sandbox_saves gives it."}`),
+			changes, rewindSandbox),
+		define("keep_sandbox", "Keep a sandbox",
+			"Give a sandbox another 24 hours. A sandbox nothing is done in for 24 hours - no command, file call, screen or apply - is "+
+				"deleted; in the last hour before, it and list_sandboxes carry deletes_at, and this clears it. Answers the sandbox.",
+			object([]string{"sandbox"}, pSandbox), changes, keepSandbox),
+		define("delete_sandbox", "Delete a sandbox",
+			"Delete a sandbox, its files and its saves, for good: nothing of it reaches the machine it was made from. To keep its "+
+				"changes, apply_sandbox them first.",
+			object([]string{"sandbox"}, pSandbox), destroys, deleteSandbox),
+		// Code Mode: one short program against the typed library, run beside the API (tools_codemode.go)
+		define("search_api", "Search the typed API",
+			"Find the typed calls a Code Mode program is written with: the TypeScript declarations - signature, and its one line of words - of "+
+				"the library's functions and types that match the words, the best first, a few KB at most. With no words, the namespaces of wm "+
+				"(machines, sandboxes, jobs, files, ci, cd), one line each. Read what matches before writing a program for run_code.",
+			object(nil,
+				`"q":{"type":"string","maxLength":500,"description":"A few words, such as sandbox run, ci wait or upload link. Left out: the namespaces."}`),
+			reads, searchAPI),
+		define("run_code", "Run a program (Code Mode)",
+			"Run one short TypeScript program that does many things at once, instead of one tool call at a time: use it for many steps, for "+
+				"many sandboxes at once, and for loops over results - say, ten sandboxes made, a command run in each, the results gathered and the "+
+				"sandboxes deleted, in one call, with only what the program returns coming back. A single call - one command, one file - stays with "+
+				"the ordinary tools. The code is the body of an async function given wm, a client signed in as you with machines, sandboxes, jobs, "+
+				"files and CI/CD to read: `const s = await Promise.all([1, 2, 3].map(i => wm.sandboxes.create({ from: \"dev\", task: `try ${i}` }))); "+
+				"return await Promise.all(s.map(x => wm.sandboxes.run(x.id, \"npm test\")));`. Call search_api first for the signatures; types are stripped, "+
+				"not checked. It answers {id, state, result, logs, error, calls, duration_ms}: state running, done, failed, stopped or timed_out; "+
+				"result is what the program returned, as JSON; logs its console's last 64 KB; error the message and the program's own line; calls how many "+
+				"API calls by route, every failed one in full, and the slowest. Still running at wait_s, it answers with state running: get_code_run waits "+
+				"for it. It runs in a sandbox of your own, which reaches the API alone; its calls are yours - the same checks, limits and audit - and a "+
+				"sandboxes-only key's program reaches sandboxes only. Limits of a run: the code 256 KB, 32 calls at once, 2,000 calls, 100 sandboxes made, "+
+				"the answer 1 MB; each says which it is and how to stay under it.",
+			object([]string{"code"},
+				`"code":{"type":"string","minLength":1,"maxLength":262144,"description":"The body of an async function given wm: await calls, and return what you want back."}`,
+				`"timeout_s":{"type":"number","minimum":1,"maximum":3600,"default":300,"description":"How long the program may run, in seconds; a program past it is stopped."}`,
+				`"wait_s":{"type":"number","minimum":0,"maximum":600,"default":120,"description":"How long to wait for it to end before answering with state running, in seconds."}`),
+			runsAnything, runCode),
+		define("get_code_run", "Read a Code Mode run",
+			"A Code Mode run, as run_code answers it, waiting up to wait_s seconds for it to end first: use it for a run that was still running.",
+			object([]string{"run"}, pRun,
+				`"wait_s":{"type":"number","minimum":0,"maximum":600,"default":0,"description":"How long to wait for it to end, in seconds."}`),
+			reads, getCodeRun),
+		define("stop_code_run", "Stop a Code Mode run",
+			"Stop a Code Mode run: its program is asked to end, and made to after 5 seconds. One that has ended is answered as it is.",
+			object([]string{"run"}, pRun), changes, stopCodeRun),
+		define("list_code_runs", "List your Code Mode runs",
+			"Your key's last 50 Code Mode runs, the newest first, each with its state and how long it took; read one with get_code_run for its answer "+
+				"and its console. Answers {\"object\":\"list\",\"data\":[run...]}.",
+			object(nil), reads, listCodeRuns),
 	}
 }
 
@@ -545,14 +795,15 @@ type createArgs struct {
 	Name          string            `json:"name"`
 	Project       string            `json:"project"`
 	Region        string            `json:"region"`
-	GPU           string            `json:"gpu"`
 	CPUs          int               `json:"cpus"`
+	Size          string            `json:"size"`
 	Labels        map[string]string `json:"labels"`
 	Secrets       []string          `json:"secrets"`
 	SleepWhenIdle *bool             `json:"sleep_when_idle"`
 	IdleAfterS    *int              `json:"idle_after_s"`
 	Network       *api.Network      `json:"network"`
 	Desktop       bool              `json:"desktop"`
+	Root          bool              `json:"root"`
 	WaitS         *float64          `json:"wait_s"`
 }
 
@@ -567,8 +818,8 @@ func (a *createArgs) check() error {
 }
 
 func createMachine(ctx context.Context, c *api.Client, a *createArgs) (any, error) {
-	mc := api.MachineCreate{Name: a.Name, Region: a.Region, GPU: a.GPU, CPUs: a.CPUs, Labels: a.Labels, Secrets: a.Secrets,
-		Network: a.Network, SleepWhenIdle: a.SleepWhenIdle, IdleAfterS: a.IdleAfterS, Desktop: a.Desktop, WaitS: a.WaitS}
+	mc := api.MachineCreate{Name: a.Name, Region: a.Region, CPUs: a.CPUs, Size: a.Size, Labels: a.Labels, Secrets: a.Secrets,
+		Network: a.Network, SleepWhenIdle: a.SleepWhenIdle, IdleAfterS: a.IdleAfterS, Desktop: a.Desktop, Root: a.Root, WaitS: a.WaitS}
 	if a.Project != "" {
 		id, err := c.FindProject(ctx, a.Project)
 		if err != nil {
@@ -593,7 +844,7 @@ type commandArgs struct {
 	Shell          *string           `json:"shell"`
 	Cwd            string            `json:"cwd"`
 	Env            map[string]string `json:"env"`
-	Root           bool              `json:"root"`
+	Root           *bool             `json:"root"`
 	MaxOutputBytes *int              `json:"max_output_bytes"`
 }
 
@@ -621,6 +872,8 @@ type commandResult struct {
 	Stderr     string  `json:"stderr"`
 	DurationMS float64 `json:"duration_ms"`
 	Truncated  bool    `json:"truncated"`
+	// how the machine's checkouts kept checking stand, where it has any (run_ci keep_checking)
+	Checks []api.CICheck `json:"checks,omitempty"`
 }
 
 func runCommand(ctx context.Context, c *api.Client, a *commandArgs) (any, error) {
@@ -628,8 +881,12 @@ func runCommand(ctx context.Context, c *api.Client, a *commandArgs) (any, error)
 	if len(a.Command) == 0 {
 		req.Shell = *a.Shell
 	}
-	if a.Root {
-		req.User = "root"
+	// (root true as root, false as the machine's user, left out as the machine runs its commands)
+	if a.Root != nil {
+		req.User = "user"
+		if *a.Root {
+			req.User = "root"
+		}
 	}
 	limit := 65536
 	if a.MaxOutputBytes != nil {
@@ -646,7 +903,7 @@ func runCommand(ctx context.Context, c *api.Client, a *commandArgs) (any, error)
 	stdout, cutOut := clip(res.Stdout, limit)
 	stderr, cutErr := clip(res.Stderr, limit)
 	return commandResult{ExitCode: res.ExitCode, Stdout: stdout, Stderr: stderr, DurationMS: res.DurationMS,
-		Truncated: res.Truncated || cutOut || cutErr}, nil
+		Truncated: res.Truncated || cutOut || cutErr, Checks: res.Checks}, nil
 }
 
 // clip keeps at most limit bytes of s: its start and its end, cut on whole characters, with what was left out said.
@@ -770,6 +1027,163 @@ func writeFile(ctx context.Context, c *api.Client, a *writeArgs) (any, error) {
 	return map[string]any{"machine": id, "path": a.Path, "bytes": len(*a.Content), "written": true}, nil
 }
 
+// linkArgs are a link's: the machine, the path, a folder's archive, and how long until it runs out.
+type linkArgs struct {
+	Machine    string  `json:"machine"`
+	Path       string  `json:"path"`
+	Archive    *string `json:"archive"`
+	ExpiresInS *int    `json:"expires_in_s"`
+}
+
+func (a *linkArgs) check() error {
+	if err := needMachine(a.Machine); err != nil {
+		return err
+	}
+	if a.Archive != nil && *a.Archive != "tar" && *a.Archive != "tar.gz" {
+		return inputf("archive is tar or tar.gz")
+	}
+	if a.ExpiresInS != nil && (*a.ExpiresInS < 60 || *a.ExpiresInS > 3600) {
+		return inputf("expires_in_s is between 60 and 3600")
+	}
+	if a.Archive != nil && (a.Path == "home" || a.Path == "work") {
+		return nil
+	}
+	return checkPath(a.Path)
+}
+
+// linkResult is a link made, with the command that uses it.
+type linkResult struct {
+	api.Transfer
+	Command string `json:"command"`
+}
+
+func downloadLink(ctx context.Context, c *api.Client, a *linkArgs) (any, error) {
+	return makeLink(ctx, c, a, "GET")
+}
+
+func uploadLink(ctx context.Context, c *api.Client, a *linkArgs) (any, error) {
+	return makeLink(ctx, c, a, "PUT")
+}
+
+func makeLink(ctx context.Context, c *api.Client, a *linkArgs, method string) (any, error) {
+	id, err := c.FindMachine(ctx, a.Machine)
+	if err != nil {
+		return nil, err
+	}
+	t, err := c.CreateTransfer(ctx, id, api.TransferCreate{Path: a.Path, Method: method, Archive: a.Archive, ExpiresInS: a.ExpiresInS})
+	if err != nil {
+		return nil, err
+	}
+	return linkResult{Transfer: *t, Command: linkCommand(*t)}, nil
+}
+
+// linkCommand is the line that uses a link with curl: a download into a file of its own name, an upload of FILE.
+func linkCommand(t api.Transfer) string {
+	if t.Method == "PUT" {
+		return "curl -fsS -T FILE '" + t.URL + "'"
+	}
+	name := path.Base(t.Path)
+	if t.Archive != nil {
+		name += "." + *t.Archive
+	}
+	return "curl -fsS -o '" + strings.ReplaceAll(name, "'", "_") + "' '" + t.URL + "'"
+}
+
+// jobStartArgs are start_job's: what to run, as run_command takes it, but root and a cap on its output.
+type jobStartArgs struct {
+	Machine string            `json:"machine"`
+	Command []string          `json:"command"`
+	Shell   *string           `json:"shell"`
+	Cwd     string            `json:"cwd"`
+	Env     map[string]string `json:"env"`
+}
+
+func (a *jobStartArgs) check() error {
+	if err := needMachine(a.Machine); err != nil {
+		return err
+	}
+	hasShell := a.Shell != nil && strings.TrimSpace(*a.Shell) != ""
+	switch {
+	case len(a.Command) > 0 && hasShell:
+		return inputf("give command or shell, not both")
+	case len(a.Command) == 0 && !hasShell:
+		return inputf(`say what to run: command, such as ["python3", "train.py"], or shell, such as "make all > build.log"`)
+	}
+	return nil
+}
+
+func startJob(ctx context.Context, c *api.Client, a *jobStartArgs) (any, error) {
+	id, err := c.FindMachine(ctx, a.Machine)
+	if err != nil {
+		return nil, err
+	}
+	return c.StartJob(ctx, id, api.JobStart{Command: a.Command, Shell: a.Shell, Cwd: a.Cwd, Env: a.Env})
+}
+
+// jobArgs name a job of a machine - get_job's without one names them all - and where in its log to read.
+type jobArgs struct {
+	Machine  string `json:"machine"`
+	Job      string `json:"job"`
+	Offset   *int64 `json:"offset"`
+	MaxBytes *int   `json:"max_bytes"`
+	// get_job only: seconds to wait for the job to end, 0 to 600
+	WaitS *float64 `json:"wait_s"`
+}
+
+func (a *jobArgs) check() error {
+	if err := needMachine(a.Machine); err != nil {
+		return err
+	}
+	if a.MaxBytes != nil && (*a.MaxBytes < 1 || *a.MaxBytes > 1<<20) {
+		return inputf("max_bytes is between 1 and 1048576")
+	}
+	return checkWait(a.WaitS)
+}
+
+func getJob(ctx context.Context, c *api.Client, a *jobArgs) (any, error) {
+	id, err := c.FindMachine(ctx, a.Machine)
+	if err != nil {
+		return nil, err
+	}
+	if a.Job == "" {
+		if a.Offset != nil || a.MaxBytes != nil || a.WaitS != nil {
+			return nil, inputf("offset, max_bytes and wait_s are for one job: name it")
+		}
+		jobs, err := c.ListJobs(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if jobs == nil {
+			jobs = []api.Job{}
+		}
+		return map[string]any{"object": "list", "data": jobs}, nil
+	}
+	var offset int64
+	if a.Offset != nil {
+		offset = *a.Offset
+	}
+	most := 0
+	if a.MaxBytes != nil {
+		most = *a.MaxBytes
+	}
+	var wait time.Duration
+	if a.WaitS != nil {
+		wait = time.Duration(*a.WaitS * float64(time.Second))
+	}
+	return c.GetJobWait(ctx, id, a.Job, offset, most, wait)
+}
+
+func stopJob(ctx context.Context, c *api.Client, a *jobArgs) (any, error) {
+	if a.Job == "" {
+		return nil, inputf("say which job: its id, as start_job answered it")
+	}
+	id, err := c.FindMachine(ctx, a.Machine)
+	if err != nil {
+		return nil, err
+	}
+	return c.StopJob(ctx, id, a.Job)
+}
+
 func pauseMachine(ctx context.Context, c *api.Client, a *machineArgs) (any, error) {
 	id, err := c.FindMachine(ctx, a.Machine)
 	if err != nil {
@@ -812,6 +1226,7 @@ type forkArgs struct {
 	Labels  map[string]string `json:"labels"`
 	Backup  string            `json:"backup"`
 	CPUs    int               `json:"cpus"`
+	Size    string            `json:"size"`
 	WaitS   *float64          `json:"wait_s"`
 }
 
@@ -819,8 +1234,8 @@ func (a *forkArgs) check() error {
 	if err := needMachine(a.Machine); err != nil {
 		return err
 	}
-	if a.CPUs != 0 && a.Backup == "" {
-		return inputf("cpus is only for a fork from a backup: a fork of the machine as it is now keeps its size")
+	if (a.CPUs != 0 || a.Size != "") && a.Backup == "" {
+		return inputf("cpus and size are only for a fork from a backup: a fork of the machine as it is now keeps its size")
 	}
 	return checkWait(a.WaitS)
 }
@@ -837,7 +1252,7 @@ func forkMachine(ctx context.Context, c *api.Client, a *forkArgs) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := c.ForkMachine(ctx, id, api.MachineFork{Name: a.Name, Labels: a.Labels, Backup: a.Backup, CPUs: a.CPUs, WaitS: a.WaitS})
+	f, err := c.ForkMachine(ctx, id, api.MachineFork{Name: a.Name, Labels: a.Labels, Backup: a.Backup, CPUs: a.CPUs, Size: a.Size, WaitS: a.WaitS})
 	if err != nil {
 		return nil, err
 	}
@@ -913,10 +1328,14 @@ func deleteMachine(ctx context.Context, c *api.Client, a *machineArgs) (any, err
 	if err != nil {
 		return nil, err
 	}
-	if err := c.DeleteMachine(ctx, id); err != nil {
+	kept, err := c.DeleteMachineKept(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"machine": id, "deleted": true}, nil
+	if kept != nil {
+		return map[string]any{"machine": id, "deleted": true, "kept": true, "restorable_until": kept.RestorableUntil, "message": kept.Message}, nil
+	}
+	return map[string]any{"machine": id, "deleted": true, "kept": false}, nil
 }
 
 func checkSecretNames(names []string) error {
@@ -1129,12 +1548,34 @@ func checkNetwork(n *api.Network) error {
 
 type noArgs struct{}
 
-func listGPUs(ctx context.Context, c *api.Client, _ *noArgs) (any, error) {
-	list, err := c.GPUs(ctx)
-	if err == nil && list.Data == nil {
-		list.Data = []api.GpuOffer{}
+type newAppArgs struct {
+	App string `json:"app"`
+	On  *bool  `json:"on"`
+}
+
+func (a *newAppArgs) check() error {
+	if a.On == nil {
+		return inputf("on says true or false")
 	}
-	return list, err
+	if !api.ValidAppName(a.App) {
+		return inputf("app is an app's name, as list_new_machine_apps gives it, such as codex")
+	}
+	return nil
+}
+
+func listNewMachineApps(ctx context.Context, c *api.Client, _ *noArgs) (any, error) {
+	apps, err := c.ListAccountApps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if apps == nil {
+		apps = []api.AccountApp{}
+	}
+	return map[string]any{"object": "list", "data": apps}, nil
+}
+
+func setNewMachineApp(ctx context.Context, c *api.Client, a *newAppArgs) (any, error) {
+	return c.SetAccountApp(ctx, a.App, *a.On)
 }
 
 func listRegions(ctx context.Context, c *api.Client, _ *noArgs) (any, error) {
@@ -1151,7 +1592,63 @@ func listRegions(ctx context.Context, c *api.Client, _ *noArgs) (any, error) {
 	}{"list", list}, nil
 }
 
+// list_sizes: GET /v1/sizes as it is, each product's list its own; a list the API leaves out given as an empty one.
+func listSizes(ctx context.Context, c *api.Client, _ *noArgs) (any, error) {
+	list, err := c.Sizes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if list.Data == nil {
+		list.Data = []api.MachineSize{}
+	}
+	if list.Deploy == nil {
+		list.Deploy = []api.DeployPrice{}
+	}
+	return list, nil
+}
+
 func whoami(ctx context.Context, c *api.Client, _ *noArgs) (any, error) { return c.Me(ctx) }
+
+// What each product lets agents do in the account, as the API answers it: the hosted server's get_rules says the same.
+func getRules(ctx context.Context, c *api.Client, _ *noArgs) (any, error) { return c.GetRules(ctx) }
+
+// A place a person works in, as list_workspaces says it: their own account, or an organisation they are in. The hosted server
+// says the same.
+type workspace struct {
+	ID           string `json:"id"`
+	Object       string `json:"object"`
+	Kind         string `json:"kind"` // person or org
+	Name         string `json:"name"`
+	Role         string `json:"role"`
+	People       *int   `json:"people,omitempty"`
+	KeyWorksHere bool   `json:"key_works_here"`
+}
+
+// What list_workspaces says with a key made in an organisation.
+const workspacesOrgKey = "This key was made in an organisation and works there alone: what else its person is in is theirs to " +
+	"see, with a key of their own account."
+
+func listWorkspaces(ctx context.Context, c *api.Client, _ *noArgs) (any, error) {
+	me, err := c.Me(ctx)
+	if err != nil {
+		return nil, err
+	}
+	here := workspace{ID: me.Account.ID, Object: "workspace", Kind: api.AccountPerson, Name: me.Account.Name, Role: me.Role, KeyWorksHere: true}
+	if me.InOrg() {
+		here.Kind = api.AccountOrg
+		return map[string]any{"object": "list", "data": []workspace{here}, "next": nil, "note": workspacesOrgKey}, nil
+	}
+	orgs, err := c.Orgs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all := []workspace{here}
+	for _, o := range orgs {
+		people := o.People
+		all = append(all, workspace{ID: o.ID, Object: "workspace", Kind: api.AccountOrg, Name: o.Name, Role: o.Role, People: &people})
+	}
+	return api.Page[workspace]{Object: "list", Data: all}, nil
+}
 
 // What tells this server to read the docs from anywhere but their own address.
 const envDocsURL = "WHEELMACHINE_DOCS_URL"

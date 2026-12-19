@@ -11,21 +11,35 @@ import (
 	"wheelmachine/frontend/cli/api"
 )
 
-// runFlags is the flags of exec and sh.
+// runFlags is the flags of exec and sh, and the flags they were parsed into.
 type runFlags struct {
+	fs   *flag.FlagSet
 	root *bool
 	cwd  *string
 	env  labelFlag
 }
 
 func commandFlags(fs *flag.FlagSet) runFlags {
-	f := runFlags{
-		root: fs.Bool("root", false, "run it as root inside the machine"),
-		cwd:  fs.String("cwd", "", "where it starts, an absolute `path`; the work folder when left out"),
-		env:  labelFlag{},
-	}
+	f := runFlags{fs: fs, env: labelFlag{}}
+	f.root = fs.Bool("root", false, "run it as root inside the machine; --root=false as its user; left out, as the machine runs its "+
+		"commands: as root on a machine made with --root, else as its user")
+	f.cwd = fs.String("cwd", "", "where it starts, an absolute `path`; the work folder when left out")
 	fs.Var(f.env, "env", "a `KEY=VALUE` for its environment; repeat for more")
 	return f
+}
+
+// userAsked is whom --root asks a command or a terminal to run as: "root" with it, "user" with --root=false, and "" when it
+// is left out - as the machine runs them, as root on a machine made with --root, else as its user.
+func userAsked(fs *flag.FlagSet, root bool) string {
+	said := false
+	fs.Visit(func(f *flag.Flag) { said = said || f.Name == "root" })
+	switch {
+	case !said:
+		return ""
+	case root:
+		return "root"
+	}
+	return "user"
 }
 
 func (a *app) exec(ctx context.Context, args []string) error {
@@ -59,9 +73,7 @@ func (a *app) sh(ctx context.Context, args []string) error {
 }
 
 func (a *app) runIn(ctx context.Context, machine string, req api.ExecRequest, f runFlags) error {
-	if *f.root {
-		req.User = "root"
-	}
+	req.User = userAsked(f.fs, *f.root)
 	req.Cwd = *f.cwd
 	if len(f.env) > 0 {
 		req.Env = f.env
@@ -76,6 +88,12 @@ func (a *app) runIn(ctx context.Context, machine string, req api.ExecRequest, f 
 	if err != nil {
 		return err
 	}
+	return a.printRun(res)
+}
+
+// printRun prints what a command wrote - the bytes as they came, stdout and stderr apart, or its JSON - and ends as the
+// command did: with its exit code (exitError) when it was not 0.
+func (a *app) printRun(res *api.ExecResult) error {
 	if a.json {
 		if err := a.printJSON(res); err != nil {
 			return err
@@ -83,9 +101,11 @@ func (a *app) runIn(ctx context.Context, machine string, req api.ExecRequest, f 
 	} else {
 		out := []byte(res.Stdout)
 		if res.StdoutBase64 != "" {
-			if out, err = base64.StdEncoding.DecodeString(res.StdoutBase64); err != nil {
+			b, err := base64.StdEncoding.DecodeString(res.StdoutBase64)
+			if err != nil {
 				return fmt.Errorf("the command's output could not be read: %w", err)
 			}
+			out = b
 		}
 		if _, err := a.stdout.Write(out); err != nil {
 			return err
@@ -101,6 +121,9 @@ func (a *app) runIn(ctx context.Context, machine string, req api.ExecRequest, f 
 		case res.Truncated:
 			fmt.Fprintln(a.stderr, "wm: the output was too long and was cut; for long output, write it to a file and copy it with wm cp")
 		}
+	}
+	if res.Warning != "" && !a.json {
+		fmt.Fprintln(a.stderr, "wm: "+res.Warning)
 	}
 	if res.ExitCode != 0 {
 		return &exitError{code: exitCode(res.ExitCode)}

@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"wheelmachine/frontend/cli/api"
 )
 
 // A terminal as the API offers one (a WebSocket upgrade), for the tests of wm ssh: what is typed comes back in
@@ -20,6 +22,44 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		return
 	}
+	s.terminalOpen(w, r)
+}
+
+// A deployment's terminal, as the API offers one: the same stand-in, opened only into one of its instances - a scheduled job's
+// only while one of its runs goes - as its app's user, in its app's folder.
+func (s *Server) serviceTerminal(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	d := s.serviceAt(w, r)
+	going := false
+	if d != nil {
+		for _, x := range s.Deploy.jobRuns[d.ID] {
+			going = going || x.State == api.DeployJobStarting || x.State == api.DeployJobRunning
+		}
+	}
+	s.mu.Unlock()
+	switch {
+	case d == nil:
+		return
+	case r.URL.Query().Has("user") || r.URL.Query().Has("cwd"):
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "a service's terminal opens as its app's user, in its app's folder: leave out user and cwd"})
+		return
+	case d.RunsAs == api.DeployRunsJob && !going:
+		refuse(w, r, Refusal{Status: 409, Code: "conflict",
+			Detail: "It has no running instance: a scheduled job runs only while one of its runs goes. Press Run now, then open its terminal."})
+		return
+	}
+	if n, err := strconv.Atoi(or(r.URL.Query().Get("instance"), "1")); err != nil || n < 1 {
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "instance is the number of one of its instances, 1 for its first"})
+		return
+	} else if n > 1 && (d.RunsAs == api.DeployRunsJob || n > d.Instances) {
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "It has no instance " + itoa(n) + "."})
+		return
+	}
+	s.terminalOpen(w, r)
+}
+
+// A terminal's stand-in opened over the connection: what is typed comes back in capitals until it ends.
+func (s *Server) terminalOpen(w http.ResponseWriter, r *http.Request) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		refuse(w, r, Refusal{Status: 426, Code: "invalid_request", Detail: "a terminal is a WebSocket"})
 		return
