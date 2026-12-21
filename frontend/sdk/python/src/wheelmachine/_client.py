@@ -7,6 +7,7 @@ import os
 import random
 import re
 import time
+import uuid
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -14,11 +15,13 @@ from urllib.parse import urlencode, quote
 
 from ._errors import APIConnectionError, APITimeoutError, WheelmachineError, error_from_answer
 from ._http import Answer, Body, BytesBody, Failure, OpenBody, Proxy, Target, Transport, is_timeout, proxy_from_environment
-from ._models import (Code, CodeConnection, CodeGrant, FolderEntry, FolderGrant, FolderList, FolderListing, FolderTrash, GpuList, Me, RateLimit,
-                      Region, ResponseInfo, Usage, UsageLimits, _answered)
+from ._models import (Code, CodeConnection, CodeGrant, CodeRepoMade, FolderEntry, FolderGrant, FolderList, FolderListing, FolderTrash, Me, RateLimit,
+                      Region, ResponseInfo, SizeList, Usage, UsageLimits, _answered)
 from ._pagination import PageIterator
-from ._resources import (Agents, Apps, Audit, ConfirmCodes, Credit, Deployments, FileData, Keys, Machines, Models, Orgs, Ports, Projects, Requests, Secrets,
-                         _file_body)
+from ._databases import Databases
+from ._work import Cd, Ci, CodeMode, Files, Jobs, Sandboxes
+from ._resources import (Agents, Apps, Audit, Billing, ConfirmCodes, Credit, Deployments, FileData, Keys, Machines, Models, Notices, Orgs, Ports, Projects, Requests,
+                         Secrets, _file_body)
 from ._version import __version__
 
 __all__ = ["Wheelmachine", "DEFAULT_BASE_URL"]
@@ -104,6 +107,12 @@ class Wheelmachine:
 
     machines: Machines
     ports: Ports
+    sandboxes: Sandboxes
+    jobs: Jobs
+    files: Files
+    ci: Ci
+    cd: Cd
+    code_mode: CodeMode
     deployments: Deployments
     apps: Apps
     projects: Projects
@@ -111,7 +120,9 @@ class Wheelmachine:
     secrets: Secrets
     orgs: Orgs
     requests: Requests
+    databases: Databases
     audit: Audit
+    notices: Notices
 
     def __init__(
         self,
@@ -146,6 +157,12 @@ class Wheelmachine:
         self._jitter: Callable[[], float] = random.random
         self.machines = Machines(self)
         self.ports = Ports(self)
+        self.sandboxes = Sandboxes(self)
+        self.jobs = Jobs(self)
+        self.files = Files(self)
+        self.ci = Ci(self)
+        self.cd = Cd(self)
+        self.code_mode = CodeMode(self)
         self.deployments = Deployments(self)
         self.apps = Apps(self)
         self.projects = Projects(self)
@@ -156,8 +173,11 @@ class Wheelmachine:
         self.agents = Agents(self)
         self.orgs = Orgs(self)
         self.requests = Requests(self)
+        self.databases = Databases(self)
         self.audit = Audit(self)
+        self.notices = Notices(self)
         self.credit = Credit(self)
+        self.billing = Billing(self)
 
     @property
     def base_url(self) -> str:
@@ -189,13 +209,17 @@ class Wheelmachine:
         data, _ = self._json("GET", "/v1/regions")
         return [Region.from_dict(r) for r in _list_of(data)]
 
-    def gpus(self) -> GpuList:
-        """GPUs on offer now, where they are and what an hour costs."""
-        data, info = self._json("GET", "/v1/gpus")
-        return _answered(GpuList.from_dict(data or {}), info)
+    def sizes(self) -> SizeList:
+        """The sizes a machine comes in and what an hour and a month of each come to, in the account's currency; those of
+        Wheelflow's own CI machines (``ci``), made for CI and CD alone; what a
+        deployment of each kind and size comes to by the hour; and whether deploying an image or a Dockerfile
+        (``deploy_images``), and a deployment's TCP ports (``deploy_tcp``), are open yet: they are shown before they open."""
+        data, info = self._json("GET", "/v1/sizes")
+        return _answered(SizeList.from_dict(data or {}), info)
 
     def usage(self, *, month: Union[str, date, None] = None, project: Optional[str] = None) -> Usage:
-        """Each machine's running time and cost in a month (``"2026-10"``; this month when left out)."""
+        """Each machine's and each deployment's running time and cost in a month (``"2026-10"``; this month when left
+        out)."""
         query: List[Tuple[str, str]] = []
         if month is not None:
             query.append(("month", month.strftime("%Y-%m") if isinstance(month, date) else month))
@@ -285,7 +309,7 @@ class Wheelmachine:
     # --- code access ---------------------------------------------------------------------------------------------
 
     def code(self) -> Code:
-        """The GitHub and GitLab the account connects, and the repositories its teams are given."""
+        """The GitHub, GitLab and Bitbucket the account connects, and the repositories its teams are given."""
         data, info = self._json("GET", "/v1/code")
         return _answered(Code.from_dict(data or {}), info)
 
@@ -313,7 +337,8 @@ class Wheelmachine:
         return [str(r.get("repo", "")) for r in _list_of(data)]
 
     def team_code(self, project: str) -> List[CodeGrant]:
-        """The repositories a team is given."""
+        """The repositories a team is given: every repository of a connection first (``repo`` is ``"*"``), where it is
+        given that."""
         data, _ = self._json("GET", "/v1/projects/" + quote(project, safe="") + "/code")
         return [CodeGrant.from_dict(g) for g in _list_of(data)]
 
@@ -324,8 +349,39 @@ class Wheelmachine:
                                 payload={"connection": connection, "repo": repo, "access": access})
         return _answered(CodeGrant.from_dict(data or {}), info)
 
+    def grant_every_repository(self, project: str, connection: str, access: str = "read") -> CodeGrant:
+        """Give a team every repository a connection reaches, now and later, as one grant, to ``read`` or to ``write``
+        (push) too: its full managers', owners' and admins'. Where the team is given a repository alone too, the grant that
+        gives more holds."""
+        return self.grant_code(project, connection, "*", access)
+
+    def make_repository(
+        self,
+        connection: str,
+        name: str,
+        *,
+        private: bool = True,
+        description: Optional[str] = None,
+        project: Optional[str] = None,
+        access: str = "write",
+        idempotency_key: Optional[str] = None,
+    ) -> CodeRepoMade:
+        """Makes a new repository on a connection's GitHub account or GitLab group - private unless ``private`` is False,
+        with a README - and gives it to a team at once, to push to unless ``access`` is ``read``: the team ``project`` names,
+        by its id or its name, or your one team. An organisation's owners and admins make them, and a person in their own
+        account; their agents make private ones. Where the team could not be given it yet, ``grant`` is None and ``note``
+        says what to do. Like a machine's ``create``, a retry never makes two."""
+        payload: Dict[str, Any] = {"name": name, "private": private, "access": access}
+        if description is not None:
+            payload["description"] = description
+        if project is not None:
+            payload["project"] = project
+        data, info = self._json("POST", "/v1/code/connections/" + quote(connection, safe="") + "/repos", payload=payload,
+                                idempotency_key=idempotency_key or str(uuid.uuid4()))
+        return _answered(CodeRepoMade.from_dict(data or {}), info)
+
     def revoke_code(self, project: str, grant: str) -> None:
-        """Take a repository from a team."""
+        """Take a repository from a team, or every repository it was given of a connection."""
         self._json("DELETE", "/v1/projects/" + quote(project, safe="") + "/code/" + quote(grant, safe=""))
 
     # --- how a call is made ---------------------------------------------------------------------------------------
@@ -347,6 +403,7 @@ class Wheelmachine:
         command: bool = False,
         timeout: Optional[float] = None,
         confirm_code: Optional[str] = None,
+        key: Optional[str] = None,
     ) -> Tuple[Any, ResponseInfo]:
         """A call with a JSON answer: the answer's JSON (None when it has no body) and how it came."""
         body = None
@@ -364,6 +421,7 @@ class Wheelmachine:
             command=command,
             timeout=timeout,
             confirm_code=confirm_code,
+            key=key,
         )
         info = self._info(answer)
         if not answer.content.strip():
@@ -390,6 +448,7 @@ class Wheelmachine:
         accept: str = "application/json",
         buffer: bool = True,
         confirm_code: Optional[str] = None,
+        key: Optional[str] = None,
     ) -> Answer:
         """One call, tried again when it is safe and worth it. Returns a 2xx or 3xx answer, its body read into
         `content` when `buffer`; raises the error for any other. `repeatable`: a POST that does the same however
@@ -397,7 +456,8 @@ class Wheelmachine:
         time, shown once, so it is never sent again once it may have reached the API, not even when refused for a
         moment; only when it could not go out at all. `command`: a command run in a machine, which may have run
         whatever its answer, unless the answer says it never reached its machine (`not_run`): a 503 is tried again
-        only then."""
+        only then. `key`: the credential this one call is made with, in place of the client's key - a runner ask's claim
+        code (`ci.runners.claim`)."""
         target = self._target.prefix + path
         if query:
             target += "?" + urlencode(list(query), quote_via=quote)
@@ -410,8 +470,9 @@ class Wheelmachine:
                 ("User-Agent", USER_AGENT),
                 ("Accept", accept),
             ]
-            if self._key.value():
-                headers.insert(0, ("Authorization", "Bearer " + self._key.value()))
+            credential = key if key is not None else self._key.value()
+            if credential:
+                headers.insert(0, ("Authorization", "Bearer " + credential))
             if idempotency_key is not None:
                 headers.append(("Idempotency-Key", idempotency_key))
             if confirm_code is not None:

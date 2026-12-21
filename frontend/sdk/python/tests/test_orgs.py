@@ -18,7 +18,7 @@ from wheelmachine import AuditEvent, BadRequestError, DeviceLogin, HeldBy, Org, 
 ADA = {"id": "acc_0000000000000000000000ada1", "name": "Ada Lovelace", "email": None, "github_login": "ada"}
 ACME = {"id": "acc_00000000000000000000000077", "name": "Acme", "person": ADA, "role": "member",
         "teams": ["prj_00000000000000000000000001"],
-        "limits": {"max_machines": 5, "max_vcpus": None, "gpus": False, "month_cap_usd": 200.0}}
+        "limits": {"max_machines": 5, "max_vcpus": None, "month_cap_usd": 200.0}}
 
 
 def events(n: int):
@@ -41,7 +41,7 @@ class Organisations(APITest):
         assert me.person is not None and me.limits is not None
         self.assertEqual((me.person.name, me.person.email, me.person.github_login), ("Ada Lovelace", None, "ada"))
         self.assertEqual((me.role, me.teams), ("member", ["prj_00000000000000000000000001"]))
-        self.assertEqual((me.limits.max_machines, me.limits.max_vcpus, me.limits.gpus, me.limits.month_cap_usd), (5, None, False, 200.0))
+        self.assertEqual((me.limits.max_machines, me.limits.max_vcpus, me.limits.month_cap_usd), (5, None, 200.0))
         # in no team yet: an empty list, not None
         self.api.org = dict(ACME, teams=[])
         self.assertEqual(self.client.me().teams, [])

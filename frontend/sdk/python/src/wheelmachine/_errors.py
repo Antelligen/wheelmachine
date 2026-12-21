@@ -7,7 +7,10 @@ said when to try again, ``retry_after`` in seconds. No error ever carries the AP
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Type
+from typing import TYPE_CHECKING, Any, Dict, Optional, Type
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ._models import MachineRequest
 
 __all__ = [
     "WheelmachineError",
@@ -23,6 +26,7 @@ __all__ = [
     "RateLimitError",
     "InternalServerError",
     "UnavailableError",
+    "WaitingForApproval",
 ]
 
 
@@ -130,6 +134,17 @@ class InternalServerError(WheelmachineError):
 class UnavailableError(WheelmachineError):
     """502, 503, 504: nothing available or no answer just now; ``retry_after`` says when to try again. A 503
     ``not_open`` is something not open: waiting does not change it, so it is not tried again."""
+
+
+class WaitingForApproval(WheelmachineError):
+    """202: an agent's call on Deploy its account's rules make wait for a person's OK - nothing is done yet. ``request``
+    is the request it waits as: a person approves or declines it signed in to the dashboard, and it runs out in a day;
+    ``client.requests.get`` follows it. A key used as wm, wm-mcp and the libraries use one acts as its person, so this
+    library's own calls never wait: only calls made through the hosted MCP server (api.wheelmachine.ai/mcp) do."""
+
+    def __init__(self, request: "MachineRequest", *, request_id: Optional[str] = None) -> None:
+        super().__init__("Waiting for your approval: {}".format(request.id), status=202, request_id=request_id)
+        self.request = request
 
 
 _BY_STATUS: Dict[int, Type[WheelmachineError]] = {

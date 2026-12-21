@@ -204,19 +204,50 @@ class Giving(APITest):
         with self.assertRaises(NotFoundError):
             self.client.requests.ask("fork", "nobody")
 
+    def test_a_repository_asked_for_a_team(self) -> None:
+        team = self.api.first_project
+        q = self.client.requests.ask_for_repository(team, "acme/api", access="write", why="fixing the export")
+        assert q.waiting_on is not None and q.last_response is not None
+        self.assertEqual((q.kind, q.way, q.state, q.machine, q.from_team, q.repo, q.access, q.connection, q.holder.name, q.waiting_on.who,
+                          q.last_response.status), ("repo", "team", "waiting", None, team, "acme/api", "write", None, "Ada Lovelace", "asker", 201))
+        sent = self.api.requests("POST", "/v1/requests$")[-1]
+        self.assertEqual(sent.json(), {"kind": "repo", "team": team, "repo": "acme/api", "access": "write", "why": "fixing the export"})
+        self.assertTrue(sent.headers.get("idempotency-key"), "a request is a create: it carries an Idempotency-Key")
+        # the OK of the person who made the key, then a full manager's
+        self.api.approve(q.id)
+        waits = self.client.requests.get(q.id)
+        assert waits.waiting_on is not None
+        self.assertEqual((waits.waiting_on.who, waits.repo, waits.access), ("manager", "acme/api", "write"))
+        # asked again while it waits: the same request; read is what is asked when nothing is said
+        again = self.client.requests.ask_for_repository(team, "acme/api")
+        assert again.last_response is not None
+        self.assertEqual((again.id, again.last_response.status), (q.id, 200))
+        self.assertEqual(self.client.requests.ask_for_repository(team, "acme/docs").access, "read")
+        before = len(self.api.seen)
+        for bad in ((team, "acme/api", "admin"), ("", "acme/api", "read"), (team, "", "read")):
+            with self.assertRaises(ValueError):
+                self.client.requests.ask_for_repository(bad[0], bad[1], access=bad[2])  # type: ignore[arg-type]
+        self.assertEqual(len(self.api.seen), before)
+        with self.assertRaises(NotFoundError) as other:
+            self.client.requests.ask_for_repository("prj_00000000000000000000000999", "acme/api")
+        self.assertIn("no such team", str(other.exception))
+        self.api.org = None
+        with self.assertRaises(ConflictError):
+            self.client.requests.ask_for_repository(team, "acme/api")
+
     def test_a_teams_rules_and_the_managers_levels(self) -> None:
         rules = self.client.projects.rules(self.api.first_project)
         self.assertIsInstance(rules, TeamRules)
-        self.assertEqual((rules.hand_offs, rules.forks, rules.gpus, rules.open_internet, rules.month_budget_usd, rules.models, rules.set_by),
-                         ("ask", "ask", True, True, None, "any", None))
+        self.assertEqual((rules.hand_offs, rules.forks, rules.open_internet, rules.month_budget_usd, rules.models, rules.set_by),
+                         ("ask", "ask", True, None, "any", None))
         # (forks are asked for or off, never free; hand-offs may be free)
-        self.api.rules[self.api.first_project] = {"hand_offs": "free", "forks": "off", "gpus": False, "month_budget_usd": 50.0,
+        self.api.rules[self.api.first_project] = {"hand_offs": "free", "forks": "off", "month_budget_usd": 50.0,
                                                   "spent_usd": 12.5, "open_machines": 2, "set_by": {"id": ADA["id"], "name": "Ada Lovelace"},
                                                   "set_at": "2026-10-27T07:00:00Z"}
         rules = self.client.projects.rules(self.api.first_project)
         assert rules.set_by is not None
-        self.assertEqual((rules.hand_offs, rules.forks, rules.gpus, rules.month_budget_usd, rules.spent_usd, rules.open_machines,
-                          rules.set_by.name), ("free", "off", False, 50.0, 12.5, 2, "Ada Lovelace"))
+        self.assertEqual((rules.hand_offs, rules.forks, rules.month_budget_usd, rules.spent_usd, rules.open_machines,
+                          rules.set_by.name), ("free", "off", 50.0, 12.5, 2, "Ada Lovelace"))
         # to one of its members, what its machines came to is not said
         self.api.rules[self.api.first_project] = {"spent_usd": None, "open_machines": None}
         rules = self.client.projects.rules(self.api.first_project)

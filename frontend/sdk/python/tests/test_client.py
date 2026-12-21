@@ -184,6 +184,15 @@ class Machines(APITest):
         self.assertEqual(again.id, m.id)
         self.assertIsNone(again.ready_ms)
 
+    def test_a_machine_made_with_root_says_so_and_one_made_without_does_not(self) -> None:
+        m = self.client.machines.create(name="admin", root=True)
+        self.assertEqual(self.api.requests("POST", "^/v1/machines$")[-1].json(), {"name": "admin", "root": True})
+        self.assertTrue(m.root)
+        self.assertTrue(self.client.machines.get(m.id).root)
+        plain = self.client.machines.create(name="plain")
+        self.assertEqual(self.api.requests("POST", "^/v1/machines$")[-1].json(), {"name": "plain"}, "root is not sent when it is not given")
+        self.assertFalse(plain.root)
+
     def test_a_machine_pauses_when_idle_unless_it_is_made_not_to(self) -> None:
         m = self.client.machines.create()
         self.assertEqual((m.sleep_when_idle, m.idle_after_s), (True, 1800))
@@ -326,13 +335,13 @@ class Paging(APITest):
 
     def test_filters_go_in_the_query(self) -> None:
         other = self.api.add_project("other")["id"]
-        self.api.add_machine(project=other, labels={"team": "ml", "tier": "gpu"})
+        self.api.add_machine(project=other, labels={"team": "ml", "tier": "big"})
         self.api.add_machine(project=other, labels={"team": "web"})
-        self.api.add_machine(labels={"team": "ml", "tier": "gpu"})
-        got = list(self.client.machines.list(project=other, state="running", labels={"team": "ml", "tier": "gpu"}))
+        self.api.add_machine(labels={"team": "ml", "tier": "big"})
+        got = list(self.client.machines.list(project=other, state="running", labels={"team": "ml", "tier": "big"}))
         self.assertEqual(len(got), 1)
         q = self.api.requests("GET", "^/v1/machines$")[-1].query
-        self.assertEqual(q, {"project": [other], "state": ["running"], "label": ["team=ml", "tier=gpu"]})
+        self.assertEqual(q, {"project": [other], "state": ["running"], "label": ["team=ml", "tier=big"]})
 
     def test_an_empty_list(self) -> None:
         self.assertEqual(list(self.client.machines.list()), [])
@@ -386,15 +395,22 @@ class Exec(APITest):
 
 
 class AccountAndCatalogue(APITest):
-    def test_regions_gpus_and_usage(self) -> None:
+    def test_regions_sizes_and_usage(self) -> None:
         regions = self.client.regions()
         self.assertEqual([(r.id, r.city, r.country) for r in regions][0], ("mumbai", "Mumbai", "IN"))
-        gpus = self.client.gpus()
-        self.assertFalse(gpus.for_sale)
-        offer = gpus.data[0]
-        self.assertEqual((offer.id, offer.model, offer.count, offer.memory_gb, offer.price_per_hour_usd), ("h100x1", "H100 80GB", 1, 80, 2.53))
-        assert offer.location is not None
-        self.assertEqual(offer.location.city, "Helsinki")
+        # the sizes and their prices: a machine's, and a deployment's by the hour
+        sizes = self.client.sizes()
+        machine = next(s for s in sizes.data if s.available)
+        self.assertEqual((sizes.currency, machine.size, machine.price_per_hour, machine.price_per_month), ("USD", "ultra-2x-4gb", 0.05, 36.5))
+        small, std = sizes.deploy[0], next(p for p in sizes.deploy if p.available)
+        self.assertEqual((std.kind, std.size, std.hour, std.month, std.available), ("standard", "standard-2x-512mb", 0.0058, 4.2, True))
+        self.assertEqual((small.kind, small.available, small.opens_later), ("standard", False, "Opens later"))
+        assert sizes.deploy_images is not None
+        self.assertEqual((sizes.deploy_images.open, sizes.deploy_images.opens_later), (False, "Opens later"))
+        self.api.deploy_images_open = True
+        images = self.client.sizes().deploy_images
+        assert images is not None
+        self.assertEqual((images.open, images.opens_later), (True, None))
         self.client.machines.create()
         usage = self.client.usage(month=date(2026, 10, 1), project=self.api.first_project)
         self.assertEqual(self.api.seen[-1].query, {"month": ["2026-10"], "project": [self.api.first_project]})

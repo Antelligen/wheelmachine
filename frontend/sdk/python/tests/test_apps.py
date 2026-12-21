@@ -7,7 +7,8 @@ import unittest
 from fake_api import APP_TOKEN
 from support import APITest
 
-from wheelmachine import App, BadRequestError, ConflictError, NotFoundError, UnavailableError, WheelmachineError
+from wheelmachine import (App, AppChange, BadRequestError, ConflictError, MachinePermission, NotFoundError, UnavailableError,
+                          WheelmachineError)
 
 
 class OnAMachine(APITest):
@@ -31,10 +32,28 @@ class Apps(OnAMachine):
         self.assertEqual(desktop.url, "https://6901-{}.run.wheelmachine.ai".format(self.machine[2:]))
         self.assertEqual(desktop.path, "/vnc.html?autoconnect=1&resize=remote&reconnect=1")
         self.assertIsNone(desktop.link)
+        self.assertEqual(desktop.logo, "https://app.wheelmachine.ai/assets/apps/desktop.png")
         self.assertEqual((by["ollama"].kind, by["ollama"].port, by["ollama"].url), ("service", None, None))
+        # an AI app is in the machine once it is wanted, and says its size meanwhile
+        self.assertEqual((desktop.added, desktop.bytes, by["ollama"].added, by["ollama"].bytes), (True, None, False, 412000000))
         self.assertEqual((by["codex"].kind, by["codex"].command, by["codex"].on, by["codex"].running), ("agent", "codex", True, False))
         self.assertEqual((by["gemini"].kind, by["gemini"].command, by["gemini"].on), ("terminal", "gemini", None))
         self.assertEqual(desktop.raw["object"], "app")
+
+    def test_the_apps_for_new_machines_are_listed_and_the_ai_apps_turned_on_and_off_for_them(self) -> None:
+        apps = self.client.apps.list_for_new_machines()
+        self.assertEqual(self.api.seen[-1].path, "/v1/apps")
+        by = {a.name: a for a in apps}
+        self.assertEqual((by["cloud"].on, by["cloud"].default, by["codex"].on, by["codex"].default), (True, True, False, False))
+        self.assertTrue(by["codex"].logo and by["codex"].logo.endswith("/assets/apps/codex.png"))
+        self.assertTrue(self.client.apps.turn_on_for_new_machines("codex").on)
+        self.assertEqual(self.api.seen[-1].path, "/v1/apps/codex/on")
+        self.assertTrue({a.name: a for a in self.client.apps.list_for_new_machines()}["codex"].on)
+        self.assertFalse(self.client.apps.turn_off_for_new_machines("codex").on)
+        with self.assertRaises(ConflictError):
+            self.client.apps.turn_on_for_new_machines("editor")
+        with self.assertRaises(NotFoundError):
+            self.client.apps.turn_on_for_new_machines("nosuch")
 
     def test_an_agent_started_before_the_machines_keys_changed_says_so(self) -> None:
         by = {a.name: a for a in self.client.apps.list(self.machine)}
@@ -122,6 +141,61 @@ class Apps(OnAMachine):
             e = caught.exception
             self.assertEqual((e.status, e.code), (409, "no_apps"))
             self.assertIn("has no apps", e.detail or "")
+        self.assertEqual(self.sleeps, [])
+
+    def test_an_ai_app_turned_on_is_added_first_and_turned_off_it_is_taken_out(self) -> None:
+        on = self.client.apps.turn_on(self.machine, "ollama")
+        self.assertEqual((on.added, on.on, on.bytes), (True, True, 412000000))
+        off = self.client.apps.turn_off(self.machine, "ollama")
+        self.assertEqual((off.added, off.on), (False, False))
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_key_or_a_connected_agent_is_let_add_and_remove_a_machines_ai_apps(self) -> None:
+        self.assertEqual(self.client.apps.list_permissions(self.machine), [])
+        key = self.client.keys.create(name="builder", scopes=["cloud:machines:exec"])
+        given = self.client.apps.give_permission(self.machine, key.id)
+        seen = self.api.seen[-1]
+        self.assertEqual((seen.method, seen.path, seen.json()),
+                         ("PUT", "/v1/machines/{}/permissions/{}".format(self.machine, key.id), {"permission": "apps"}))
+        self.assertIsInstance(given, MachinePermission)
+        self.assertEqual((given.holder_id, given.holder_kind, given.holder_name, given.permission), (key.id, "key", "builder", "apps"))
+        # given again: as it is
+        self.assertEqual(self.client.apps.give_permission(self.machine, key.id).given_at, given.given_at)
+        agent = self.client.apps.give_permission(self.machine, "ags_01jb2xk3n4p5q6r7s8t9v0w1x2")
+        self.assertEqual((agent.holder_kind, agent.holder_name), ("connected_agent", "Codex"))
+        self.assertEqual([p.holder_id for p in self.client.apps.list_permissions(self.machine)], [key.id, agent.holder_id])
+        self.client.apps.take_permission(self.machine, key.id)
+        self.assertEqual(self.api.seen[-1].method, "DELETE")
+        self.assertEqual([p.holder_id for p in self.client.apps.list_permissions(self.machine)], [agent.holder_id])
+        with self.assertRaises(NotFoundError):
+            self.client.apps.take_permission(self.machine, key.id)
+        with self.assertRaises(NotFoundError):
+            self.client.apps.give_permission(self.machine, "key_nosuch")
+        with self.assertRaises(ValueError):
+            self.client.apps.give_permission(self.machine, "")
+
+    def test_an_agents_change_of_a_machines_apps_is_listed_and_undone_once(self) -> None:
+        self.assertEqual(self.client.apps.list_changes(self.machine), [])
+        self.client.apps.turn_on(self.machine, "ollama")
+        change = {"object": "app_change", "id": "apc_01jb2xk3n4p5q6r7s8t9v0w1x2", "machine": self.machine, "app": "ollama",
+                  "title": "Ollama", "change": "added", "agent": {"name": "Codex", "logo": None}, "summary": "Codex added Ollama",
+                  "can_undo": True, "undo_until": "2026-10-24T09:30:00Z", "undone_at": None, "created_at": "2026-10-23T09:30:00Z"}
+        self.api.app_changes[self.machine] = [change]
+        listed = self.client.apps.list_changes(self.machine)
+        self.assertEqual(self.api.seen[-1].path, "/v1/machines/{}/app-changes".format(self.machine))
+        self.assertTrue(all(isinstance(c, AppChange) for c in listed))
+        self.assertEqual([(c.summary, c.agent_name, c.can_undo) for c in listed], [("Codex added Ollama", "Codex", True)])
+        undone = self.client.apps.undo_change(self.machine, change["id"])
+        seen = self.api.seen[-1]
+        self.assertEqual((seen.method, seen.path, seen.json()),
+                         ("POST", "/v1/machines/{}/app-changes/{}/undo".format(self.machine, change["id"]), {}))
+        self.assertEqual(undone.can_undo, False)
+        self.assertIsNotNone(undone.undone_at)
+        self.assertFalse(next(a for a in self.client.apps.list(self.machine) if a.name == "ollama").added)
+        with self.assertRaises(ConflictError):
+            self.client.apps.undo_change(self.machine, change["id"])
+        with self.assertRaises(NotFoundError):
+            self.client.apps.undo_change(self.machine, "apc_nosuch")
         self.assertEqual(self.sleeps, [])
 
     def test_an_app_the_machine_does_not_have_is_not_found(self) -> None:

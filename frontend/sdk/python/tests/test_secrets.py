@@ -1,5 +1,5 @@
 """Secrets: the value goes in the body of the call that sets it and nowhere else - never in an answer, an object,
-an error or another call - and machines are given them by name."""
+an error or another call - and machines and deployments are given them by name."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class Secrets(APITest):
     def test_a_value_is_set_in_the_body_alone_and_never_comes_back(self) -> None:
         s = self.client.secrets.set("API_TOKEN", VALUE)
         self.assertIsInstance(s, Secret)
-        self.assertEqual((s.name, s.machines), ("API_TOKEN", []))
+        self.assertEqual((s.name, s.machines, s.deployments), ("API_TOKEN", [], []))
         self.assertEqual(s.last_response.status if s.last_response else None, 201)
         put = self.api.requests("PUT", "/v1/secrets/API_TOKEN")[-1]
         self.assertEqual(put.json(), {"value": VALUE})
@@ -57,6 +57,14 @@ class Secrets(APITest):
         # deleted, and taken off the machines given it
         self.client.secrets.delete("API_TOKEN")
         self.assertEqual(self.client.machines.get(fork.id).secrets, ["DATABASE_URL"])
+        self.assertFalse(self.carried_elsewhere(VALUE))
+
+    def test_the_deployments_given_a_secret_are_listed_with_it(self) -> None:
+        self.client.secrets.set("API_TOKEN", VALUE)
+        d = self.client.deployments.create(url="https://github.com/acme/shop", start="npm start", port=3000, secrets=["API_TOKEN"])
+        self.assertEqual([(s.name, s.machines, s.deployments) for s in self.client.secrets.list()], [("API_TOKEN", [], [d.id])])
+        # an answer from before deployments were listed lists none
+        self.assertEqual(Secret.from_dict({"name": "API_TOKEN", "machines": []}).deployments, [])
         self.assertFalse(self.carried_elsewhere(VALUE))
 
     def test_what_is_not_right_is_refused_before_any_call_and_says_nothing_of_the_value(self) -> None:

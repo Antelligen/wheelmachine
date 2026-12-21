@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from support import APITest
 
-from wheelmachine import CreditBalance, CreditEntry, CreditPurchase, WheelmachineError
+from wheelmachine import CreditBalance, CreditEntry, CreditOther, CreditPurchase, WheelmachineError
 
 
 class TheCredit(APITest):
@@ -24,6 +24,18 @@ class TheCredit(APITest):
         self.assertEqual(credit.next, "1")
         self.assertEqual(self.api.seen[-1].query.get("limit"), ["1"])
         self.assertEqual(self.client.me().standing.credit_usd, 4.8688)
+
+    def test_a_deployments_running_time_is_an_entry_that_names_it(self) -> None:
+        self.api.credit_entries.insert(0, {
+            "id": "ce_" + "d" * 26, "object": "credit_entry", "kind": "machine_time", "amount_usd": -0.02, "reason": "Running time",
+            "machine": None, "machine_name": None, "deployment": "dep_" + "1" * 26, "deployment_name": "shop",
+            "at": "2026-11-02T09:31:00Z", "updated_at": "2026-11-02T11:09:00Z"})
+        entries = self.client.credit.get().entries
+        self.assertEqual([(e.kind, e.machine, e.machine_name, e.deployment, e.deployment_name) for e in entries],
+                         [("machine_time", None, None, "dep_" + "1" * 26, "shop"), ("welcome", None, None, None, None)])
+        # an entry from before deployments were named names none
+        old = CreditEntry.from_dict({"id": "ce_1", "kind": "machine_time", "amount_usd": -0.1, "machine": "m_1", "machine_name": "box"})
+        self.assertEqual((old.machine_name, old.deployment, old.deployment_name), ("box", None, None))
 
     def test_every_entry_page_after_page(self) -> None:
         for n in range(3):
@@ -55,6 +67,36 @@ class TheCredit(APITest):
             self.client.credit.buy(30)
         self.assertEqual(wrong.exception.code, "invalid_request")
 
+    def test_any_whole_amount_is_bought_where_the_other_amount_is_offered(self) -> None:
+        self.api.buy_open = True
+        credit = self.client.credit.get()
+        self.assertIsNone(credit.buy_other)
+        purchase = self.client.credit.buy(25)
+        self.assertEqual((purchase.checkout.quantity, purchase.checkout.other), (1, None))
+        with self.assertRaises(WheelmachineError) as four:
+            self.client.credit.buy(1234)
+        self.assertEqual((four.exception.code, four.exception.detail), ("invalid_request", "amount is 10, 25, 50 or 100"))
+        self.api.buy_other = {"price_id": "pri_" + "o" * 26, "min": 10, "max": 25000}
+        credit = self.client.credit.get()
+        self.assertIsInstance(credit.buy_other, CreditOther)
+        self.assertEqual((credit.buy_other.price_id, credit.buy_other.min, credit.buy_other.max), ("pri_" + "o" * 26, 10, 25000))
+        purchase = self.client.credit.buy(1234)
+        self.assertEqual((purchase.amount, purchase.checkout.price_id, purchase.checkout.quantity), (1234, "pri_" + "o" * 26, 1234))
+        self.assertIsInstance(purchase.checkout.other, CreditOther)
+        self.assertEqual(self.api.seen[-1].json(), {"amount": 1234})
+        with self.assertRaises(WheelmachineError) as wrong:
+            self.client.credit.buy(25001)
+        self.assertEqual(wrong.exception.detail, "amount is a whole number from 10 to 25000")
+        self.assertEqual((credit.buy_other.raise_max, credit.buy_other.raise_at), (None, None))
+        # a new account's: up to 1,000 for now, rising to 25,000 at its day
+        self.api.buy_other = {"price_id": "pri_" + "o" * 26, "min": 10, "max": 1000,
+                              "raise": {"max": 25000, "at": "2026-11-28T09:30:00Z", "after_days": 14}}
+        other = self.client.credit.get().buy_other
+        self.assertEqual((other.max, other.raise_max, other.raise_at, other.raise_after_days), (1000, 25000, "2026-11-28T09:30:00Z", 14))
+        with self.assertRaises(WheelmachineError) as above:
+            self.client.credit.buy(1001)
+        self.assertEqual(above.exception.detail, "amount is a whole number from 10 to 1000")
+
     def test_credit_run_out_says_so(self) -> None:
         self.api.credit_usd = -0.04
         credit = self.client.credit.get()
@@ -76,8 +118,6 @@ class TheCredit(APITest):
         self.assertEqual((limits.currency, limits.account.month_cap, limits.account.month_cap_usd, limits.yours[0].limit), ("GBP", 160, 200.0, 160))
         me = self.client.me()
         self.assertEqual((me.standing.currency, me.standing.credit, me.standing.credit_usd), ("GBP", 5.0, 6.25))
-        gpus = self.client.gpus()
-        self.assertEqual((gpus.currency, gpus.data[0].price_per_hour, gpus.data[0].price_per_hour_usd), ("GBP", 2.024, 2.53))
         usage = self.client.usage()
         self.assertEqual(usage.currency, "GBP")
         self.api.currency_fixed = True

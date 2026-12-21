@@ -6,7 +6,7 @@ import unittest
 
 from support import APITest
 
-from wheelmachine import NotFoundError
+from wheelmachine import ConflictError, NotFoundError
 
 
 class CodeAccess(APITest):
@@ -19,6 +19,32 @@ class CodeAccess(APITest):
         self.assertEqual((g.project, g.repo, g.access), ("prj_00000000000000000000000001", "acme/api", "write"))
         self.assertEqual(self.api.requests("PUT", "/v1/projects/prj_00000000000000000000000001/code")[-1].json(),
                          {"connection": "code_1", "repo": "acme/api", "access": "write"})
+        # every repository the connection reaches, now and later, as one grant: to read unless write is said
+        every = self.client.grant_every_repository("prj_00000000000000000000000001", "code_1")
+        self.assertEqual((every.repo, every.access), ("*", "read"))
+        self.assertEqual(self.api.requests("PUT", "/v1/projects/prj_00000000000000000000000001/code")[-1].json(),
+                         {"connection": "code_1", "repo": "*", "access": "read"})
+        self.client.grant_every_repository("prj_00000000000000000000000001", "code_1", "write")
+        self.assertEqual(self.api.requests("PUT", "/v1/projects/prj_00000000000000000000000001/code")[-1].json(),
+                         {"connection": "code_1", "repo": "*", "access": "write"})
+
+    def test_a_repository_made_and_given_to_a_team_at_once_once_however_often_it_is_tried(self) -> None:
+        made = self.client.make_repository("code_1", "billing", description="Invoices.", project="research")
+        self.assertEqual((made.repo, made.host, made.url, made.private, made.note), ("acme/billing", "github.com", "https://github.com/acme/billing", True, None))
+        self.assertEqual((made.grant.project, made.grant.repo, made.grant.access), ("research", "acme/billing", "write"))
+        sent = self.api.requests("POST", "/v1/code/connections/code_1/repos")[-1]
+        # private unless it is said otherwise, to push to unless read is said, and the team only where it is named
+        self.assertEqual(sent.json(), {"name": "billing", "private": True, "access": "write", "description": "Invoices.", "project": "research"})
+        self.assertTrue(sent.headers.get("idempotency-key"), "a retry never makes two")
+        self.client.make_repository("code_1", "site", private=False, access="read", idempotency_key="make-site")
+        self.assertEqual(self.api.requests("POST", "/v1/code/connections/code_1/repos")[-1].json(), {"name": "site", "private": False, "access": "read"})
+        again = self.client.make_repository("code_1", "site", private=False, access="read", idempotency_key="make-site")
+        self.assertEqual((again.repo, again.private, again.grant.access), ("acme/site", False, "read"))
+        self.assertTrue(again.last_response.replayed, "the second answer is the first one's, and nothing more is made")
+        with self.assertRaises(ConflictError):
+            self.client.make_repository("code_1", "api")
+        with self.assertRaises(NotFoundError):
+            self.client.make_repository("code_9", "web")
 
     def test_what_a_machine_reaches_and_a_pull_request_from_it(self) -> None:
         m = self.client.machines.create(name="box")

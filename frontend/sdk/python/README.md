@@ -45,14 +45,15 @@ client = Wheelmachine(api_key=key.secret)
 credit = client.credit.get()                    # what is left: running time taken from it
 print(credit.balance, credit.currency, credit.empty)
 for entry in client.credit.entries():           # every entry, the newest first
-    print(entry.at, entry.kind, entry.amount, entry.machine_name)
+    print(entry.at, entry.kind, entry.amount, entry.machine_name or entry.deployment_name)
 purchase = client.credit.buy(25)                # buy 25 of the account's currency: pay it at purchase.checkout.url
 print(purchase.checkout.url)
 client.credit.set_currency("EUR")               # count the credit in euros, until your first purchase, or until we change it for you
 ```
 
-Credit is bought in 10, 25, 50 or 100 of your account's currency through Paddle. See
-https://docs.wheelmachine.ai/billing.html.
+Credit is bought in 10, 25, 50 or 100 of your account's currency through Paddle - or, where `credit.buy_other` says so, any whole
+amount from 10 to 25,000 in one payment (a new account up to 1,000 in all, until one of its purchases has been paid
+for 14 days). See https://docs.wheelmachine.ai/billing.html.
 
 ## Organisations and the audit
 
@@ -131,8 +132,9 @@ its team, an owner or an admin: `machines.fork` answers it with the request, and
   Hold what a machine reaches on the internet with `network=` on `create`/`update` - `{"internet": "closed"}`, or
   `{"internet": "allowed", "allow": ["api.github.com", "*.githubusercontent.com", "140.82.112.0/20"]}` (names for web,
   ranges for other ports); a running machine's policy changes at once, without a restart. `machine.network` shows it.
-  `client.secrets.list()` gives names and the machines given each - a value is never answered again, and never put
-  in an error. Read the value from somewhere safe (a file, a vault, the environment), never write it in code.
+  `client.secrets.list()` gives names and the machines and deployments given each - a value is never answered again,
+  and never put in an error. Read the value from somewhere safe (a file, a vault, the environment), never write it in
+  code.
 - **Your own AI keys** are set once, under the names agents read them by: `client.secrets.set("ANTHROPIC_API_KEY",
   key)` keeps it outside every machine - each holds a placeholder, and the key is sent only to its provider's hosts -
   and every machine gets it (`machine.ai_keys`). `every_machine=False` keeps it on the machines given it, and
@@ -168,10 +170,12 @@ most 20 ports open, and the few it uses itself cannot be opened.
 
 ## Deploy
 
-An app put on the internet from a repository of your connections, a public repository's https address, or a folder, on
-a machine of its own at a public address. It is charged as any machine is, builds included, and pauses once nobody has
-visited for 30 minutes and its app is quiet, unless `keep_awake=True`; the next visit wakes it. One made from a team's
-machine type pauses as the type says.
+An app put on the internet at a public address, from a repository of your connections, a public repository's https
+address, or a folder. It is charged by the second while it runs, as its size is priced, and runs all the time unless
+`keep_awake=False`: then it sleeps once nobody has visited for 30 minutes - or for `idle_after_s` seconds, from 300
+to 86400 - and its app is quiet, and the next visit wakes it. One made from a team's type sleeps as the type says.
+`pause()` stops it until `resume()`. Its builds are free until the first version is live, up to 3 hours a day for the
+account; after that, new versions build beside the live one.
 
 ```python
 app = client.deployments.create(upload=True, build="npm ci", start="npm start", port=3000)
@@ -179,11 +183,47 @@ sent = client.deployments.send_folder(app.id, "./shop")  # without keys, tokens 
 app = client.deployments.wait(app.id)
 print(app.state, app.url)  # live, and its address
 client.deployments.redeploy(app.id)  # a build that fails leaves the live version running
-client.deployments.delete(app.id)  # and its machine, with all its files
+client.deployments.rollback(app.id)  # the version live before, live again: nothing fetched or built
+client.deployments.push_image(app.id, "ghcr.io/acme/shop:1", username="acme", password_secret="GHCR_TOKEN")  # as an image
+print(client.deployments.image(app.id).digest)  # once pushed: what the registry keeps it as
+client.deployments.delete(app.id)  # and everything of it: its files and its versions
 ```
 
-`client.deployments.folder_files("./shop")` says what `send_folder()` would send, and sends nothing. See
+`client.deployments.folder_files("./shop")` says what `send_folder()` would send, and sends nothing. A template is
+deployed by its id alone, its files sent for you: `client.deployments.create(template="nextjs")`, and
+`client.deployments.templates()` lists them. `push_image()` pushes a version to a registry - GitHub's, Docker Hub, your
+own - as a standard container image, to run wherever containers run; `image()` says how its newest push stands. See
 https://docs.wheelmachine.ai/deploy.html.
+
+A deploy project holds several services, each at an address of its own. The first is deployed at once; each one added
+after waits for Deploy, and runs nothing until then. A variable names another service by its name.
+
+```python
+project = client.deployments.create_project("shop")
+web = client.deployments.add_service(project.id, url="https://github.com/acme/shop", root="apps/web", start="npm start", port=3000, name="web")
+api = client.deployments.add_service(project.id, url="https://github.com/acme/shop", root="apps/api", build="go build -o app .",
+                                     start="./app", port=8080, name="api")  # waits for Deploy
+client.deployments.add_variable(project.id, "API_URL", value="${{api.ADDRESS}}", used_by=[web.id])
+client.deployments.apply(project.id)  # api deployed for the first time, and web with its new variable
+stack = client.deployments.create_project("stack", template="next-go-api")  # a template of several services, wired
+```
+
+## CI
+
+A repository's checks, run on copies of a worker kept warm for it, on Wheelflow's own CI machines: 2 CPUs and 8 GB each.
+
+```python
+client.ci.repos.create("acme/shop")  # its worker is made ready: the repository cloned, every step run once
+run = client.ci.run("acme/shop", branch="main")  # a branch's newest commit, waited for to its end
+print(run.state, run.failure)  # passed; or failed, and its first failure: its step, file, line and words
+for test in client.ci.runs.tests(run.id, state="failed"):
+    print(test.name, test.file, test.line)
+```
+
+In a computer of yours in the cloud or a sandbox, `client.ci.run("acme/shop", path=".")` checks the changes in the
+checkout there that are not pushed yet. `client.ci.runners` makes runners of your own, for your computers to take a
+share of a repository's runs - an agent asks for one with `ci.runners.ask`, which you approve on the dashboard's Requests
+page - and `client.cd` says what is live in each environment. See https://docs.wheelmachine.ai/ci.html.
 
 ## Apps
 
