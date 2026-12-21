@@ -2,6 +2,44 @@
 
 `wm`, the Wheelmachine command line, and `wm-mcp`, its MCP server for agents. Each release is tagged `wm-v<version>`.
 
+## 0.1.7
+
+- CI and CD are open to every account: `wm -h` names `wm ci` and `wm cd`, the README tells of them, and `wm-mcp` lists
+  their tools wherever the API says CI is open to its key, as it does now for every key.
+- `wm-mcp` gains `list_ci_runners`, which the hosted MCP server has too: an agent reads a repository's runners - computers
+  of the person's own that do part of the work of its runs - and the computers linked with each, never a token.
+- A runner can be asked for: `wm ci runners ask <repo>`, with `--name` and `--why`, asks, and a person approves the ask on
+  the dashboard's Requests page - in an organisation, an owner or an admin too. Its answer is the one command to run on the
+  computer that is to do the work, `WM_CI_RUNNER_CLAIM=<code> wm ci runner` - the code in its environment, never on a
+  command line others on the computer can read - which waits for the approval, takes the runner's token once, keeps it in a
+  file only that computer's user can read under wm's own folder, and links with it: wm never shows the token. The code can
+  be given on the first line of a file named by `--claim-file`, or with `--claim`, too; started again with the same code,
+  it links with the token it kept. The first computer that claims a code is the only one that can take its token: each
+  claim says a secret of that computer's own - made from a key wm keeps in its folder, which only that computer's user can
+  read - and its name, which the Requests page shows, and a claim from another computer is told that another claimed it
+  first. `wm requests --runners` lists such asks, with the computer that claimed each. `wm-mcp` gains `ask_for_ci_runner`,
+  which the hosted MCP server has too, to ask and answer that command; and `start_ci_runner`, its own, which asks and starts
+  that command on its own computer, in the background, never answering the code or the token, and never handing the runner
+  the key wm-mcp calls the API with. The Go client has `AskCIRunner`, `ClaimCIRunner` and `ListRunnerRequests`.
+- `wm-mcp` gains `list_code` and `list_team_repositories`, which the hosted MCP server has too: an agent reads the account's
+  code hosts, the repositories given to its person's teams and, for those who give teams repositories, what a connection
+  reaches - never a token. The words it gives agents say who connects code and gives it to teams.
+- `wm requests ask repo <owner/name> --team <team>` asks, in an organisation, that a team of yours be given a repository of
+  its code, to read - or with `--write` to push to it too: it waits for your own OK in the dashboard, then for a full manager
+  of the team, an owner or an admin. `wm requests` lists such asks, and shows what came of one. `wm-mcp` gains
+  `ask_for_repository`, which the hosted MCP server has too: an agent asks the same way, and never decides.
+- `wm code make <connection> <name>` makes a new repository on a connected GitHub account or GitLab group, with a
+  README, and gives it to a team at once, so its machines and agents work on it straight away: private unless
+  `--public`, given to the team `--team` names - left out, your one team - to push to unless `--read`, and with
+  `--description` its one line. In an organisation its owners and admins make repositories, and in your own account you
+  do; an agent's key makes private ones alone. `wm-mcp` gains `make_repository`, which the hosted MCP server has too,
+  and the Go client `MakeRepository`.
+- `wm code grant <team> <connection> every <read|write>` gives a team every repository a connection reaches, now and
+  later, as one grant: `wm code` lists it as every repository of that connection, and `wm code revoke` takes it away.
+  Where a team is given a repository alone too, the grant that gives more holds. In your own account, a connection you
+  make gives your teams every repository it reaches, to push too. The Go client's `GrantCode` takes `api.EveryRepo` for
+  it, and `wm-mcp`'s `list_team_repositories` says such a grant with `*` for its repository.
+
 ## 0.1.6
 
 - `wm ci runner` links a computer of your own - a laptop, a server, a sandbox anywhere - to a repository's runner, and the

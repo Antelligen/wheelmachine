@@ -450,6 +450,54 @@ func baseTools() []tool {
 				`"body":{"type":"string","maxLength":60000,"description":"What it changes and how it was tested, at most 60000 bytes. On GitLab, no line of it may begin with /."}`,
 				`"draft":{"type":"boolean","default":false,"description":"Open it as a draft."}`),
 			makesOutside, openPullRequest),
+		define("list_code", "List the account's code",
+			"The account's code: whether GitHub, GitLab and Bitbucket can be connected, its connections to them, the repositories "+
+				"given to your teams - each with its team, host, connection and access, read or write - the branches no machine "+
+				"pushes to (protected_branches), and your own linked accounts (links). In an organisation, its owners and admins "+
+				"connect the hosts and give teams repositories, as a team's full managers may; in a person's own account, the person "+
+				"does, and a connection they make gives their teams every repository it reaches. A grant whose repo is * is every "+
+				"repository its connection reaches, now and later. Given a connection, the repositories it reaches instead, which "+
+				"only those who give teams repositories may see. It never says a token.",
+			object(nil,
+				`"connection":{"type":"string","minLength":1,"description":"A connection's id (code_...), as this tool lists them: list the repositories it reaches instead."}`),
+			reads, listCode),
+		define("list_team_repositories", "List a team's repositories",
+			"The repositories a team was given, each with its host, connection and access, read or write; one whose repo is * "+
+				"is every repository its connection reaches, now and later. Its machines and sandboxes reach these, and git in "+
+				"them works on these alone of what the account connects.",
+			object([]string{"team"},
+				`"team":{"type":"string","minLength":1,"description":"The team: its id (prj_...) or its name."}`),
+			reads, listTeamRepositories),
+		define("ask_for_repository", "Ask for a repository for a team",
+			"In an organisation, ask that a team you are in be given a repository of the account's code, to read or to write, "+
+				"saying why. A person decides it: it waits for your person's own OK, signed in to the dashboard, then for a full "+
+				"manager of the team, an owner or an admin - one OK where your person is one of them. Approved, the team is given "+
+				"it, and its machines and sandboxes reach it. Whether a connection reaches the repository is not said as it is "+
+				"asked: an ask for one that none reaches fails once it is approved, saying why. Asking again for the same "+
+				"repository while it waits answers the same ask. An agent never approves it.",
+			object([]string{"team", "repo"},
+				`"team":{"type":"string","minLength":1,"description":"The team: its id (prj_...) or its name."}`,
+				`"repo":{"type":"string","minLength":1,"description":"The repository's path on its host, such as acme/api."}`,
+				`"access":{"type":"string","enum":["read","write"],"default":"read","description":"read to clone and pull it; write to push to it too."}`,
+				`"connection":{"type":"string","minLength":1,"description":"A connection's id (code_...), as list_code lists them: only where more than one could reach the same path."}`,
+				`"why":{"type":"string","maxLength":280,"description":"Why the team needs it, which the person deciding reads."}`),
+			makes, askForRepository),
+		define("make_repository", "Make a repository for a team",
+			"Make a new repository on a code host the account connects - a GitHub organisation or person's own account, or a GitLab "+
+				"group - and give it to a team at once, so its machines and sandboxes clone it and push to it straight away. It has a "+
+				"README on its default branch: push a branch of your own to it and open a pull request (open_pull_request). An "+
+				"organisation's owners and admins make repositories, and a person in their own account, and their agents; a member is "+
+				"refused. It is private: a public one (private false) takes a key that holds cloud:projects:write. Not on Bitbucket; on "+
+				"GitLab, the group's token must hold the api scope. Where the team could not be given it yet, grant is null and note "+
+				"says what to do.",
+			object([]string{"connection", "name"},
+				`"connection":{"type":"string","minLength":1,"description":"A connection's id (code_...), as list_code lists them: a GitHub account or a GitLab group."}`,
+				`"name":{"type":"string","minLength":1,"maxLength":100,"description":"Its name: letters, digits, dots, dashes and underscores."}`,
+				`"team":{"type":"string","minLength":1,"description":"The team given it: its id (prj_...) or its name. Left out, your one team."}`,
+				`"private":{"type":"boolean","default":true,"description":"False makes it public, with a key that holds cloud:projects:write."}`,
+				`"access":{"type":"string","enum":["read","write"],"default":"write","description":"write to push to it too; read to clone and pull it alone."}`,
+				`"description":{"type":"string","maxLength":350,"description":"One line, shown with it on GitHub or GitLab."}`),
+			makesOutside, makeRepository),
 		define("whoami", "Who am I",
 			"The account and API key in use: the key's scopes and projects, and whether the account can spend.",
 			object(nil), reads, whoami),
@@ -1482,6 +1530,164 @@ func openPullRequest(ctx context.Context, c *api.Client, a *pullArgs) (any, erro
 		return nil, err
 	}
 	return c.OpenPullRequest(ctx, id, api.PullRequestCreate{Repository: a.Repository, Host: a.Host, Head: a.Head, Base: a.Base, Title: a.Title, Body: a.Body, Draft: a.Draft})
+}
+
+// What list_code is given: a connection, to list the repositories it reaches instead of the account's code.
+type listCodeArgs struct {
+	Connection string `json:"connection"`
+}
+
+// The account's code by GET /v1/code, or a connection's repositories by GET /v1/code/connections/{id}/repos: each the API's own
+// answer to the caller, as the hosted server gives it on. Neither says a token: the API shows a connection's never, and a person's
+// link by its login alone.
+func listCode(ctx context.Context, c *api.Client, a *listCodeArgs) (any, error) {
+	if connection := strings.TrimSpace(a.Connection); connection != "" {
+		return answered(ctx, true, func(ctx context.Context) error {
+			_, err := c.CodeRepos(ctx, connection)
+			return err
+		})
+	}
+	return answered(ctx, false, func(ctx context.Context) error {
+		_, err := c.Code(ctx)
+		return err
+	})
+}
+
+// What list_team_repositories is given: the team, by its id or its name.
+type teamCodeArgs struct {
+	Team string `json:"team"`
+}
+
+func (a *teamCodeArgs) check() error {
+	if strings.TrimSpace(a.Team) == "" {
+		return inputf("say which team: its id (prj_...) or its name")
+	}
+	return nil
+}
+
+// The repositories a team was given, by GET /v1/projects/{id}/code: the API's own answer, as the hosted server gives it on. A team
+// of another account's, or one the caller is not in, is no such project there.
+func listTeamRepositories(ctx context.Context, c *api.Client, a *teamCodeArgs) (any, error) {
+	id, err := c.FindProject(ctx, strings.TrimSpace(a.Team))
+	if err != nil {
+		return nil, err
+	}
+	return answered(ctx, true, func(ctx context.Context) error {
+		_, err := c.TeamCode(ctx, id)
+		return err
+	})
+}
+
+// What ask_for_repository is given: the team, by its id or its name; the repository's path; the access, read unless write is
+// asked; the connection, where more than one could reach the path; and why.
+type askRepoArgs struct {
+	Team       string `json:"team"`
+	Repo       string `json:"repo"`
+	Access     string `json:"access"`
+	Connection string `json:"connection"`
+	Why        string `json:"why"`
+}
+
+func (a *askRepoArgs) check() error {
+	switch {
+	case strings.TrimSpace(a.Team) == "":
+		return inputf("say which team: its id (prj_...) or its name")
+	case strings.TrimSpace(a.Repo) == "":
+		return inputf("say which repository: its path on its host, such as acme/api")
+	case a.Access != "" && a.Access != "read" && a.Access != "write":
+		return inputf("access is read or write")
+	}
+	return nil
+}
+
+// A repository asked for a team, by POST /v1/requests: the API's own answer, the request, as the hosted server gives it on, with
+// a note of what comes next.
+func askForRepository(ctx context.Context, c *api.Client, a *askRepoArgs) (any, error) {
+	team, err := c.FindProject(ctx, strings.TrimSpace(a.Team))
+	if err != nil {
+		return nil, err
+	}
+	ask := api.RequestAsk{Kind: api.RequestRepo, Team: team, Repo: strings.TrimSpace(a.Repo), Access: a.Access,
+		Connection: strings.TrimSpace(a.Connection), Why: a.Why}
+	if ask.Access == "" {
+		ask.Access = "read"
+	}
+	var raw json.RawMessage
+	if _, err := c.AskRequest(api.KeepAnswer(ctx, &raw), ask); err != nil {
+		return nil, err
+	}
+	out, err := plain(raw, false)
+	if err != nil {
+		return nil, err
+	}
+	return dbWithNote(out, repoAskNote(raw)), nil
+}
+
+// What make_repository is given: the connection it is made on; its name; the team given it, by its id or its name - left out,
+// the caller's one team; whether it is private, true unless false is given; the team's access, write unless read is asked; and
+// a description of one line.
+type makeRepoArgs struct {
+	Connection  string  `json:"connection"`
+	Name        string  `json:"name"`
+	Team        string  `json:"team"`
+	Private     *bool   `json:"private"`
+	Access      string  `json:"access"`
+	Description *string `json:"description"`
+}
+
+func (a *makeRepoArgs) check() error {
+	switch {
+	case strings.TrimSpace(a.Connection) == "":
+		return inputf("say which connection: its id (code_...), as list_code lists them")
+	case strings.TrimSpace(a.Name) == "":
+		return inputf("say the new repository's name")
+	case a.Access != "" && a.Access != "read" && a.Access != "write":
+		return inputf("access is read or write")
+	}
+	return nil
+}
+
+// A repository made on a connection's host and given to a team at once, by POST /v1/code/connections/{id}/repos: the API's own
+// answer, as the hosted server gives it on - where the team could not be given it yet, its note says what to do. Sent once, with
+// an idempotency key its retries carry, so a retry never makes two.
+func makeRepository(ctx context.Context, c *api.Client, a *makeRepoArgs) (any, error) {
+	r := api.RepoCreate{Name: strings.TrimSpace(a.Name), Public: a.Private != nil && !*a.Private, Project: strings.TrimSpace(a.Team), Read: a.Access == "read"}
+	if a.Description != nil {
+		r.Description = *a.Description
+	}
+	return answered(ctx, false, func(ctx context.Context) error {
+		_, err := c.MakeRepository(ctx, strings.TrimSpace(a.Connection), r)
+		return err
+	})
+}
+
+// What comes next of a repository asked, in the words both servers give an agent: whose OK it waits for, or how it went.
+func repoAskNote(raw []byte) string {
+	var q struct {
+		State     string `json:"state"`
+		WaitingOn *struct {
+			Who string `json:"who"`
+		} `json:"waiting_on"`
+	}
+	if json.Unmarshal(raw, &q) != nil {
+		return ""
+	}
+	switch {
+	case q.State == "done":
+		return "The team is given it: list_team_repositories shows it."
+	case q.State == "failed":
+		return "It could not be given: failure says why."
+	case q.State == "approved":
+		return "It is approved and being given: list_team_repositories shows it once it is."
+	case q.State != "waiting":
+		return ""
+	case q.WaitingOn != nil && q.WaitingOn.Who == "asker":
+		return "The team is not given it yet: the ask waits for your person's own OK, signed in to the dashboard at " +
+			"https://app.wheelmachine.ai/requests, then for a full manager of the team, an owner or an admin. " +
+			"list_team_repositories shows it once it is given."
+	}
+	return "The team is not given it yet: the ask waits for the OK of a full manager of the team, an owner or an admin. " +
+		"list_team_repositories shows it once it is given."
 }
 
 func turnAppOn(ctx context.Context, c *api.Client, a *appArgs) (any, error) {

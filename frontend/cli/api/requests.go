@@ -46,12 +46,16 @@ type WaitingOn struct {
 // (or one above them), or asked for by the person who would get it - or a member's fork of a machine they hold, its
 // Holder and Receiver both them, made once it is approved: from the machine as it is then, or from the Backup asked. Of
 // kind deploy, in any account, it is an agent's call on Deploy that its person's rules made wait for approval (DeployRules):
-// Rule, What, Call and Agent say it, and Result is the id its answer named once it was made.
+// Rule, What, Call and Agent say it, and Result is the id its answer named once it was made. Of kind repo, it is a
+// repository asked for a team (FromTeam): Repo, Access and Connection say it, its Holder and Receiver are the person who
+// asked, and Result is the team's grant of it once it is given. Of kind runner, in any account, it is a runner asked for a CI
+// repository (AskCIRunner): Repo, CIRepo and RunnerName say it, Agent the agent that asked where one did, and Result is the
+// runner once it is made.
 type Request struct {
 	ID          string          `json:"id"`
 	Object      string          `json:"object"`
-	Kind        string          `json:"kind"` // fork, hand_off or deploy
-	Way         string          `json:"way"`  // give, ask, or back: a machine handed off, back with the one who handed it off; agent for deploy
+	Kind        string          `json:"kind"` // fork, hand_off, deploy, repo or runner
+	Way         string          `json:"way"`  // give, ask, or back: a machine handed off, back with the one who handed it off; agent for deploy; team for repo; runner for runner
 	Machine     *RequestMachine `json:"machine"`
 	Holder      PersonName      `json:"holder"`
 	Receiver    PersonName      `json:"receiver"`
@@ -81,6 +85,27 @@ type Request struct {
 	Agent         *RequestAgent `json:"agent"`
 	Deployment    *string       `json:"deployment"`
 	DeployProject *string       `json:"deploy_project"`
+	// for a repository asked for a team (kind repo), nil for every other: its path on its host, the access asked - read or write
+	// - and the connection it named, nil where it named none
+	Repo       *string `json:"repo"`
+	Access     *string `json:"access"`
+	Connection *string `json:"connection"`
+	// for a runner asked for a repository (kind runner), nil for every other: the repository by its CI id (its path is Repo), the
+	// runner's name, whether its computer claimed it, and the computer its claim is paired with - the name it gave, nil until a
+	// computer first claims it; Result is the runner, once it is made. And in the ask's own answer alone, its claim (AskCIRunner)
+	CIRepo     *string       `json:"ci_repo"`
+	RunnerName *string       `json:"runner_name"`
+	Claimed    *bool         `json:"claimed"`
+	Computer   *string       `json:"computer"`
+	Claim      *RequestClaim `json:"claim,omitempty"`
+}
+
+// RequestClaim is the claim of a runner asked for, in the ask's answer alone: the code the computer that is to do the work claims
+// the runner's token with, the one command that does it there, and when the ask runs out unless a person approves it.
+type RequestClaim struct {
+	Code      string    `json:"code"`
+	Command   string    `json:"command"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // RequestCall is an agent's call on Deploy as it made it, and the API's status once it was made (nil before).
@@ -103,6 +128,8 @@ const (
 	RequestFork    = "fork"
 	RequestHandOff = "hand_off"
 	RequestDeploy  = "deploy" // an agent's call on Deploy, waiting for approval or decided
+	RequestRepo    = "repo"   // a repository asked for a team
+	RequestRunner  = "runner" // a runner asked for a CI repository
 )
 
 // StateWords is a request's state in the words the dashboard says it: whose OK it waits for, or how it ended.
@@ -139,18 +166,30 @@ func (q Request) StateWords() string {
 			return "Waiting for " + or(name, "its holder")
 		}
 		if q.WaitingOn != nil && q.WaitingOn.Who == "admin" {
+			if q.Kind == RequestRunner {
+				return "Waiting for an owner or an admin"
+			}
 			return "Waiting for an admin"
 		}
-		if q.Kind == RequestFork {
-			// (a manager below full decides no fork: an owner or an admin does, and so does a full manager of its team)
+		if q.Kind == RequestFork || q.Kind == RequestRepo {
+			// (a manager below full decides no fork, and gives a team no repository: an owner or an admin does, and so does a
+			// full manager of its team)
 			return "Waiting for a full manager"
 		}
 		return "Waiting for a manager"
 	case "approved":
 		return "Approved"
 	case "done":
-		if q.Kind == RequestFork {
+		switch q.Kind {
+		case RequestFork:
 			return "Forked"
+		case RequestRepo:
+			return "Given"
+		case RequestRunner:
+			if q.Claimed != nil && *q.Claimed {
+				return "Claimed"
+			}
+			return "Made"
 		}
 		return "Handed off"
 	case "declined":
@@ -189,12 +228,18 @@ type BackTo struct {
 }
 
 // RequestAsk is an ask for a fork, or for a hand-off, of a machine of a teammate's (Of): they pick which as they
-// approve.
+// approve. Of kind repo, it is an ask for a repository (Repo, its path on its host) for a team (Team), to read or to write
+// (Access), from the connection named (Connection) where more than one could reach it. Of kind runner, it is an ask for a
+// runner (named Name) of a CI repository (Repo, its CI id or its path): AskCIRunner.
 type RequestAsk struct {
-	Kind string `json:"kind"`
-	Of   string `json:"of"`
-	Team string `json:"team,omitempty"`
-	Why  string `json:"why,omitempty"`
+	Kind       string `json:"kind"`
+	Of         string `json:"of,omitempty"`
+	Team       string `json:"team,omitempty"`
+	Why        string `json:"why,omitempty"`
+	Repo       string `json:"repo,omitempty"`
+	Access     string `json:"access,omitempty"`
+	Connection string `json:"connection,omitempty"`
+	Name       string `json:"name,omitempty"`
 
 	IdempotencyKey string `json:"-"`
 }
@@ -291,6 +336,13 @@ func (c *Client) ListDeployRequests(ctx context.Context, open bool, p ListParams
 	return c.listRequests(ctx, RequestDeploy, open, p)
 }
 
+// ListRunnerRequests is a page of the runners asked for CI repositories, those decided too unless `open`, the newest first, in
+// any account, to a key that reaches CI: each with its repository, its runner's name and, once a computer first claims it, the
+// computer its claim is paired with (Computer).
+func (c *Client) ListRunnerRequests(ctx context.Context, open bool, p ListParams) (*RequestList, error) {
+	return c.listRequests(ctx, RequestRunner, open, p)
+}
+
 func (c *Client) listRequests(ctx context.Context, kind string, open bool, p ListParams) (*RequestList, error) {
 	q := url.Values{}
 	if kind != "" {
@@ -312,7 +364,8 @@ func (c *Client) listRequests(ctx context.Context, kind string, open bool, p Lis
 	return &out, nil
 }
 
-// AskRequest asks a teammate for a fork, or a hand-off, of one of their machines.
+// AskRequest asks a teammate for a fork, or a hand-off, of one of their machines; or, of kind repo, asks for a repository for
+// a team.
 func (c *Client) AskRequest(ctx context.Context, a RequestAsk) (*Request, error) {
 	var out Request
 	cl := call{method: http.MethodPost, path: "/v1/requests", in: a, create: true, idemKey: a.IdempotencyKey, timeout: callTimeout}

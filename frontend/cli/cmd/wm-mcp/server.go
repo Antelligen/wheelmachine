@@ -80,9 +80,17 @@ const instructions = "Wheelmachine gives a person their own computers in the clo
 	"it runs: pause or stop machines that are not in use. For many steps at once - ten sandboxes, a command in each, the " +
 	"results gathered - use run_code (Code Mode) rather than one call at a time. run_ci and watch_ci run a repository's " +
 	"checks on Wheelflow's own CI machines, made for CI and CD alone: warm copies of its worker, 2 CPUs and 8 GB for a " +
-	"repository set up now (setup_ci, set_ci; list_sizes lists them under ci). Run its checks there, not in a sandbox. " +
-	"list_repositories and open_pull_request work with the person's code. A " +
-	"machine's commands get the account's secrets it was given as environment variables, so a command there can read " +
+	"repository set up now (setup_ci, set_ci; list_sizes lists them under ci); its runs can also do part of their work on " +
+	"computers of the person's own, linked as its runners (list_ci_runners; ask_for_ci_runner asks the person for one). Run its " +
+	"checks there, not in a sandbox. " +
+	"list_repositories and open_pull_request work with the person's code; list_code shows the account's code hosts and the " +
+	"repositories given to your teams, and list_team_repositories one team's. In an organisation, its owners and admins connect " +
+	"GitHub, GitLab or Bitbucket and give repositories to teams, as a team's full managers may: a member and their agents reach " +
+	"their own team's repositories alone, and ask for another with ask_for_repository, which a person above them decides. In " +
+	"a person's own account, the person connects and gives, and a connection they make gives their teams every repository it " +
+	"reaches. Those who connect, and their agents, make a new private repository for a team with make_repository. In a " +
+	"sandbox, git works on the repositories its team was given. " +
+	"A machine's commands get the account's secrets it was given as environment variables, so a command there can read " +
 	"them; these tools name secrets, and never take a value. Errors come back as results with isError and the API's " +
 	"code. search_docs looks in the docs: use it rather than guess a flag, a route or a limit."
 

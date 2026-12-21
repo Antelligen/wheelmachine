@@ -192,15 +192,19 @@ const requestsHelp = `Usage: wm requests [command] [arguments] [flags]
 
   (none), ls [--all]          the requests still open - or every one - newest first
   ls --deploy [--all]         agents' calls on Deploy waiting for approval - or decided too
+  ls --runners [--all]        runners asked for CI repositories, and the computer that claimed each
   ask fork|hand-off --of <person>
                               ask a teammate for a fork, or a hand-off, of one of their machines
+  ask repo <owner/name> --team <team> [--write] [--connection <id>]
+                              ask that a team of yours be given a repository, to read or to push too
   take-back <request>         withdraw a request you asked, while it waits
   approve <request>           approve a request; --why says why
   decline <request>           decline a request; --why says why
 
 A fork, a hand-off or an ask made with wm's key waits first for your own OK in the dashboard.
 Then whoever the team's rules name decides: for a member's fork, a full manager of the team, an
-owner or an admin. Decide at https://app.wheelmachine.ai/requests.
+owner or an admin. A repository is decided by those who give the team repositories: a full
+manager of the team, an owner or an admin. Decide at https://app.wheelmachine.ai/requests.
 
 An agent's call on Deploy that your rules make ask first (wm deployments rules) waits for a
 person who could make it themselves, and runs out in a day. Approve and decline are done signed

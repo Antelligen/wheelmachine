@@ -159,12 +159,12 @@ func ciNotOpen(r *http.Request) *fakeapi.Refusal {
 // wm-mcp lists CI's tools and CD's where the hosted server lists them - while CI is open to the key it runs with - as the API says
 // once, as wm-mcp starts, and never by a constant of its own: who may use CI is the server's to say and the owner's to open, and
 // api.CIOpen is wm's help text's alone. The one call - GET /v1/ci/runs for the newest run alone, marked as an agent's - answers
-// 501 not_open where CI is not open: the 26 tools are then not listed, and a call of one is an unknown tool, as the hosted server
+// 501 not_open where CI is not open: the 29 tools are then not listed, and a call of one is an unknown tool, as the hosted server
 // knows none of them while CI is off there. Any other answer lists them, a refusal of the key among them; and so does a call that
 // can't be made at all - offline, or with no key - after which a call of one says what is wrong.
 func TestCIToolsAreListedWhileTheAPISaysCIIsOpen(t *testing.T) {
 	ci := names(ciTools())
-	if len(ci) != 26 {
+	if len(ci) != 29 {
 		t.Fatalf("%d of CI's and CD's tools: %v", len(ci), ci)
 	}
 	listsCI := func(t *testing.T, s *session, want bool) []string {
@@ -309,7 +309,7 @@ func TestListCISaysWhereABranchsRulesAskForAChange(t *testing.T) {
 func TestCIToolsSayWhatTheyDo(t *testing.T) {
 	for _, tl := range ciTools() {
 		reads := slices.Contains([]string{"list_ci", "watch_ci", "read_ci_log", "list_ci_workflows", "list_ci_tests", "list_ci_files", "read_ci_file",
-			"list_ci_queue", "list_ci_fixes", "list_ci_days", "list_cd_environments", "get_preview"}, tl.Name)
+			"list_ci_queue", "list_ci_fixes", "list_ci_days", "list_ci_runners", "list_cd_environments", "get_preview"}, tl.Name)
 		if tl.Annotations.ReadOnlyHint != reads || tl.Annotations.DestructiveHint || tl.Annotations.OpenWorldHint {
 			t.Errorf("%s: %+v", tl.Name, tl.Annotations)
 		}
@@ -1168,6 +1168,64 @@ func TestListCIDaysAsksWhatTheHostedServerAsks(t *testing.T) {
 	}
 	if len(f.CIDaysAsked()) != 2 {
 		t.Fatal("a refused call asked the API")
+	}
+}
+
+// list_ci_runners asks the API what the hosted server asks - a repository's runners, the repository named by its path or its id -
+// and answers as it answered: each runner, how many of its computers are linked and how many of those are busy, and each computer
+// as it said itself, with the run it works on; no token, as the API lists none. No repository, one not set up for CI and one the
+// API does not know are refused in the words the other tools of a repository use, and nothing is asked of runners for them.
+func TestListCIRunnersAsksWhatTheHostedServerAsks(t *testing.T) {
+	f := fakeapi.New(t)
+	ciFixture(f)
+	run, seen := ciRunID(5), ciSince.Add(2*time.Hour)
+	runners := []api.CIRunner{
+		{Object: "ci_runner", ID: fmt.Sprintf("crn_%026d", 1), CIRepo: ciShopID, Name: "laptops", Linked: 2, Busy: 1, CreatedAt: ciSince,
+			SeenAt: &seen, Computers: []api.CIRunnerComputer{
+				{ID: "box-1", Version: "0.1.6", OS: "linux", Arch: "amd64", CPUs: 8, MemoryMB: 16384, DiskFreeMB: 51200, CIRun: &run, LinkedS: 90.5},
+				{ID: "box-2", Version: "0.1.6", OS: "darwin", Arch: "arm64", CPUs: 10, MemoryMB: 32768, DiskFreeMB: 204800, LinkedS: 30},
+			}},
+		{Object: "ci_runner", ID: fmt.Sprintf("crn_%026d", 2), CIRepo: ciShopID, Name: "spare", Computers: []api.CIRunnerComputer{},
+			CreatedAt: ciSince.Add(time.Hour)},
+	}
+	f.CIRunnersHeld(ciShopID, runners...)
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	want := compact(map[string]any{"object": "list", "data": runners})
+	for i, repo := range []string{"acme/shop", ciShopID} {
+		if isErr, text := s.toolText(2+i, "list_ci_runners", map[string]any{"repo": repo}); isErr || text != want || strings.Contains(text, "token") {
+			t.Fatalf("%s: %s", repo, text)
+		}
+	}
+	listed := "GET /v1/ci/repos/" + ciShopID + "/runners"
+	if asked := ciCalls(f); !slices.Equal(asked, []string{"GET /v1/ci/repos", listed, listed}) {
+		t.Fatalf("asked %v", asked)
+	}
+	ciAllAgents(t, f)
+	// (a repository with no runner: an empty list)
+	if isErr, text := s.toolText(4, "list_ci_runners", map[string]any{"repo": ciBlogID}); isErr || text != `{"data":[],"object":"list"}` {
+		t.Fatalf("%s", text)
+	}
+	before := len(ciCalls(f))
+	for i, c := range []struct {
+		args         map[string]any
+		code, detail string
+	}{
+		{map[string]any{}, "invalid_request", "say which repository: its CI id (ci_...) or its path, such as owner/name"},
+		{map[string]any{"repo": " "}, "invalid_request", "say which repository: its CI id (ci_...) or its path, such as owner/name"},
+		{map[string]any{"repo": "acme/none"}, "not_found", "no repository acme/none is set up for CI: list_ci lists them"},
+	} {
+		if e := s.refused(10+i, "list_ci_runners", c.args); e["code"] != c.code || e["detail"] != c.detail {
+			t.Fatalf("%v: %v", c.args, e)
+		}
+	}
+	if asked := ciCalls(f)[before:]; !slices.Equal(asked, []string{"GET /v1/ci/repos"}) {
+		t.Fatalf("asked %v", asked)
+	}
+	gone := fmt.Sprintf("ci_%026d", 9)
+	if e := s.refused(20, "list_ci_runners", map[string]any{"repo": gone}); e["code"] != "not_found" || e["status"] != 404.0 ||
+		e["detail"] != "no such CI repository" {
+		t.Fatalf("%v", e)
 	}
 }
 

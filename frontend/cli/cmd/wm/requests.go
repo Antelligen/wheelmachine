@@ -16,9 +16,10 @@ var requestCommands = map[string]subcommand{
 	"decline":   (*app).requestsDecline,
 }
 
-// wm requests: the requests to fork a machine - a member's own fork, or one for someone - or to hand it off, and agents' calls
-// on Deploy waiting for approval (--deploy), as a list, and asked or withdrawn by its words. Approve and decline are a person's,
-// signed in to the dashboard: wm asks, and the API answers a key with its refusal.
+// wm requests: the requests to fork a machine - a member's own fork, or one for someone - or to hand it off, the repositories
+// asked for teams, agents' calls on Deploy waiting for approval (--deploy), and runners asked for CI repositories (--runners), as
+// a list, and asked or withdrawn by its words.
+// Approve and decline are a person's, signed in to the dashboard: wm asks, and the API answers a key with its refusal.
 func (a *app) requests(ctx context.Context, args []string) error {
 	if len(args) == 0 || len(args[0]) > 0 && args[0][0] == '-' && args[0] != "-h" && args[0] != "--help" && args[0] != "-help" {
 		return a.requestsList(ctx, args)
@@ -27,11 +28,13 @@ func (a *app) requests(ctx context.Context, args []string) error {
 }
 
 func (a *app) requestsList(ctx context.Context, args []string) error {
-	fs := a.flags("requests", "wm requests [--all] [--deploy]", "The requests you asked, of machines you hold, coming to you, and those you "+
-		"decide: those still open, or with --all every one, the newest first. With --deploy, agents' calls on Deploy that your rules made "+
-		"wait for approval (wm deployments rules). Approve and decline them signed in to the dashboard.")
+	fs := a.flags("requests", "wm requests [--all] [--deploy | --runners]", "The requests you asked, of machines you hold, coming to you, and "+
+		"those you decide: those still open, or with --all every one, the newest first. With --deploy, agents' calls on Deploy that your "+
+		"rules made wait for approval (wm deployments rules). With --runners, runners asked for CI repositories (wm ci runners ask), "+
+		"and the computer that claimed each: the one computer that can take its token. Approve and decline them signed in to the dashboard.")
 	all := fs.Bool("all", false, "every request, not only those still open")
 	deploy := fs.Bool("deploy", false, "agents' calls on Deploy waiting for approval, or decided")
+	runners := fs.Bool("runners", false, "runners asked for CI repositories, and the computer that claimed each")
 	words, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -39,9 +42,19 @@ func (a *app) requestsList(ctx context.Context, args []string) error {
 	if err := count(words, 0, 0, ""); err != nil {
 		return err
 	}
+	if *deploy && *runners {
+		return usagef("say --deploy or --runners, not both")
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
+	}
+	if *runners {
+		list, err := c.ListRunnerRequests(ctx, !*all, api.ListParams{Limit: 200})
+		if err != nil {
+			return err
+		}
+		return a.printRunnerRequests(list.Data)
 	}
 	if *deploy {
 		list, err := c.ListDeployRequests(ctx, !*all, api.ListParams{Limit: 200})
@@ -80,6 +93,30 @@ func (a *app) printDeployRequests(list []api.Request) error {
 	return t.flush()
 }
 
+// Runners asked for CI repositories, as requests: the repository, the runner's name, who asked, the computer the ask's claim is
+// paired with - "-" until a computer first claims it - and how it stands.
+func (a *app) printRunnerRequests(list []api.Request) error {
+	switch {
+	case a.json:
+		return a.printJSON(list)
+	case a.quiet:
+		for _, q := range list {
+			fmt.Fprintln(a.stdout, q.ID)
+		}
+		return nil
+	}
+	now := a.now()
+	t := a.table("ID", "REPOSITORY", "RUNNER", "ASKED BY", "COMPUTER", "STATE", "AGE")
+	for _, q := range list {
+		computer := "-"
+		if q.Computer != nil {
+			computer = *q.Computer
+		}
+		t.row(q.ID, text(q.Repo), text(q.RunnerName), q.AskedBy.Named(), computer, q.StateWords(), age(q.CreatedAt, now))
+	}
+	return t.flush()
+}
+
 // A call on Deploy that an agent's rules made wait for approval: its request's id, or with --json the request.
 func (a *app) printWaiting(q *api.Request) error {
 	switch {
@@ -107,6 +144,12 @@ func (a *app) printRequests(list []api.Request) error {
 	now := a.now()
 	t := a.table("ID", "WHAT", "MACHINE", "ASKED BY", "FOR", "STATE", "AGE")
 	for _, q := range list {
+		if q.Kind == api.RequestRepo {
+			// (a repository for a team: the repository and the access asked where a machine goes, and the team it is for)
+			t.row(q.ID, "asks for a repository", text(q.Repo)+" ("+text(q.Access)+")", q.AskedBy.Named(), "team "+text(q.FromTeam),
+				q.StateWords(), age(q.CreatedAt, now))
+			continue
+		}
 		what := "fork"
 		if q.Kind == api.RequestHandOff {
 			what = "hand-off"
@@ -151,6 +194,9 @@ func (a *app) printRequest(q *api.Request) error {
 	if err := a.printRequests([]api.Request{*q}); err != nil {
 		return err
 	}
+	if q.Kind == api.RequestRepo {
+		return a.printRepoRequest(q)
+	}
 	if q.Backup != nil {
 		// (a fork from one of the machine's backups: made from its files, at the size asked or the original's)
 		size := "the original's size"
@@ -179,16 +225,45 @@ func (a *app) printRequest(q *api.Request) error {
 	return nil
 }
 
+// What wm says of a repository asked for a team, under its line: its team, what it waits for, and what came of it.
+func (a *app) printRepoRequest(q *api.Request) error {
+	if q.Connection != nil {
+		fmt.Fprintln(a.stdout, "from the connection", *q.Connection)
+	}
+	if q.Failure != nil {
+		fmt.Fprintln(a.stdout, *q.Failure)
+	}
+	if q.Result != nil {
+		fmt.Fprintln(a.stdout, "given to the team: wm code lists it")
+	}
+	switch {
+	case q.State != "waiting":
+	case q.WaitingOn != nil && q.WaitingOn.Who == "asker":
+		fmt.Fprintln(a.stdout, "made with a key, it waits for your own OK: approve it signed in to the dashboard, https://app.wheelmachine.ai/requests")
+	default:
+		fmt.Fprintln(a.stdout, "it waits for the OK of a full manager of the team, an owner or an admin, and the team is given it once they approve it")
+	}
+	return nil
+}
+
 func (a *app) requestsAsk(ctx context.Context, args []string) error {
-	fs := a.flags("requests ask", "wm requests ask fork|hand-off --of <person> [--why <words>]", "Ask a teammate for a fork of one of "+
-		"their machines, or for one of them. Asked with wm's key, it waits for your own OK in the dashboard first; then they pick "+
-		"which as they approve, and what the team's rules need follows.")
+	fs := a.flags("requests ask", "wm requests ask fork|hand-off --of <person> [--why <words>]\n"+
+		"       wm requests ask repo <owner/name> --team <team> [--write] [--connection <id>] [--why <words>]", "Ask a teammate for a fork of one of "+
+		"their machines, or for one of them: they pick which as they approve, and what the team's rules need follows. Or, in an "+
+		"organisation, ask that a team of yours be given a repository of its code, to read - or with --write to push to it too: a "+
+		"full manager of the team, an owner or an admin decides it. Asked with wm's key, either waits for your own OK in the "+
+		"dashboard first.")
 	of := fs.String("of", "", "the teammate whose machine: their @handle, id, e-mail address or GitHub login")
 	why := fs.String("why", "", "why, in your own words, at most 280 characters")
-	team := fs.String("team", "", "the team of yours it goes into, when it is another than the machine's")
+	team := fs.String("team", "", "the team of yours it goes into, when it is another than the machine's; for a repository, the team it is for")
+	write := fs.Bool("write", false, "for a repository: to push to it too, not only to read it")
+	connection := fs.String("connection", "", "for a repository: the connection it is given from (code_...), where more than one could reach it")
 	words, err := parse(fs, args)
 	if err != nil {
 		return err
+	}
+	if len(words) > 0 && words[0] == "repo" {
+		return a.askRepo(ctx, words, *team, *write, *connection, *why)
 	}
 	if err := count(words, 1, 1, "fork or hand-off"); err != nil {
 		return err
@@ -200,7 +275,7 @@ func (a *app) requestsAsk(ctx context.Context, args []string) error {
 	case "hand-off":
 		kind = api.RequestHandOff
 	default:
-		return usagef("ask for a fork or a hand-off, not %q", words[0])
+		return usagef("ask for a fork or a hand-off - or with repo, a repository - not %q", words[0])
 	}
 	if *of == "" {
 		return usagef("say whose machine: --of <person>")
@@ -214,6 +289,32 @@ func (a *app) requestsAsk(ctx context.Context, args []string) error {
 		if ask.Team, err = c.FindProject(ctx, *team); err != nil {
 			return err
 		}
+	}
+	q, err := c.AskRequest(ctx, ask)
+	if err != nil {
+		return err
+	}
+	return a.printRequest(q)
+}
+
+// wm requests ask repo: a repository asked for a team, by its path on its host, to read or with --write to push to it too.
+func (a *app) askRepo(ctx context.Context, words []string, team string, write bool, connection, why string) error {
+	if err := count(words, 2, 2, "repo and the repository's path, such as acme/api"); err != nil {
+		return err
+	}
+	if team == "" {
+		return usagef("say which team it is for: --team <team>")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	ask := api.RequestAsk{Kind: api.RequestRepo, Repo: words[1], Access: "read", Connection: connection, Why: why}
+	if write {
+		ask.Access = "write"
+	}
+	if ask.Team, err = c.FindProject(ctx, team); err != nil {
+		return err
 	}
 	q, err := c.AskRequest(ctx, ask)
 	if err != nil {

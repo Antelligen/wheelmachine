@@ -12,8 +12,8 @@ import (
 
 // CI: a repository's checks run on a copy of a machine kept warm for it (GET /v1/ci/repos, /v1/ci/runs).
 
-// CIOpen says whether CI is open: until it is, wm's help names no ci command, and the API answers its routes not_open.
-const CIOpen = false
+// CIOpen says whether CI is open: wm's help names its ci and cd commands once it is, as it is now for every account.
+const CIOpen = true
 
 // IsCIRepoID reports whether s has the shape of a CI repository's id: ci_ and 26 lower-case letters and digits.
 func IsCIRepoID(s string) bool { return hasIDShape(s, "ci_") }

@@ -12,6 +12,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -234,7 +236,7 @@ func TestToolsList(t *testing.T) {
 			if ann["destructiveHint"] != true || ann["readOnlyHint"] != false {
 				t.Fatalf("%s is destructive: %v", tl["name"], ann)
 			}
-		case "get_machine", "list_machines", "list_backups", "read_file", "list_regions", "list_sizes", "list_secrets", "list_apps", "list_new_machine_apps", "list_repositories", "whoami",
+		case "get_machine", "list_machines", "list_backups", "read_file", "list_regions", "list_sizes", "list_secrets", "list_apps", "list_new_machine_apps", "list_repositories", "list_code", "list_team_repositories", "whoami",
 			"get_rules", "list_workspaces", "list_domains", "list_tcp_ports", "list_variables", "get_disk", "list_environments", "get_environment", "search_templates",
 			"describe_template", "get_deployment_diagnosis", "download_link", "get_job", "list_sandboxes", "sandbox_changes", "list_sandbox_saves", "search_api", "get_code_run", "list_code_runs":
 			if ann["readOnlyHint"] != true {
@@ -253,12 +255,17 @@ func TestToolsList(t *testing.T) {
 			if ann["readOnlyHint"] != false || ann["destructiveHint"] != false {
 				t.Fatalf("%s does more than read: %v", tl["name"], ann)
 			}
-		case "create_machine", "fork_machine", "backup_machine", "turn_app_on", "open_app", "open_pull_request", "create_sandbox", "save_sandbox":
+		case "create_machine", "fork_machine", "backup_machine", "turn_app_on", "open_app", "open_pull_request", "create_sandbox", "save_sandbox",
+			"ask_for_repository", "make_repository":
 			if ann["readOnlyHint"] != false || ann["destructiveHint"] != false || ann["idempotentHint"] != false {
 				t.Fatalf("%s makes something new each call: %v", tl["name"], ann)
 			}
 			if tl["name"] == "open_pull_request" && (ann["openWorldHint"] != true || !strings.Contains(tl["description"].(string), "does not merge, approve or close anything")) {
 				t.Fatalf("open_pull_request reaches another service, and leaves merging to people: %v", tl)
+			}
+			// (a repository is made on GitHub or GitLab, and the key it needs is said, as a key made for agents does not hold it)
+			if tl["name"] == "make_repository" && (ann["openWorldHint"] != true || !strings.Contains(tl["description"].(string), "cloud:projects:write")) {
+				t.Fatalf("make_repository reaches another service, and says the key it needs: %v", tl)
 			}
 		}
 		props, _ := schema["properties"].(map[string]any)
@@ -277,7 +284,7 @@ func TestToolsList(t *testing.T) {
 	}
 	want := "search_docs list_machines create_machine get_machine run_command read_file write_file download_link upload_link start_job get_job stop_job pause_machine " +
 		"delete_machine list_regions list_sizes list_apps " +
-		"turn_app_on turn_app_off list_new_machine_apps set_new_machine_app show_app open_app take_screenshot use_screen list_repositories open_pull_request whoami get_rules list_workspaces " +
+		"turn_app_on turn_app_off list_new_machine_apps set_new_machine_app show_app open_app take_screenshot use_screen list_repositories open_pull_request list_code list_team_repositories ask_for_repository make_repository whoami get_rules list_workspaces " +
 		"create_sandbox list_sandboxes sandbox_changes apply_sandbox update_sandbox save_sandbox list_sandbox_saves rewind_sandbox keep_sandbox delete_sandbox search_api run_code get_code_run stop_code_run list_code_runs " +
 		"deploy_app deploy_service deploy_project_map list_deployments get_deployment redeploy rollback_deployment restart_service " +
 		"push_image pause_deployment resume_deployment deployment_runs " +
@@ -292,8 +299,8 @@ func TestToolsList(t *testing.T) {
 		// (CI's and CD's, listed while CI is open to the key: tools_ci_test.go)
 		"list_ci setup_ci refresh_ci run_ci watch_ci read_ci_log open_ci_machine rerun_ci list_ci_workflows list_ci_tests list_ci_files " +
 		"read_ci_file start_ci set_ci " +
-		"list_ci_queue add_to_ci_queue remove_from_ci_queue fix_ci_clash list_ci_fixes undo_ci_fix list_ci_days " +
-		"list_cd_environments get_preview promote rollback request_approval"
+		"list_ci_queue add_to_ci_queue remove_from_ci_queue fix_ci_clash list_ci_fixes undo_ci_fix list_ci_days list_ci_runners " +
+		"ask_for_ci_runner start_ci_runner list_cd_environments get_preview promote rollback request_approval"
 	if strings.Join(names, " ") != want {
 		t.Fatalf("tools %v", names)
 	}
@@ -351,6 +358,213 @@ func TestListRepositoriesAndOpenPullRequest(t *testing.T) {
 	}
 	if isErr, body := s.tool(20, "open_pull_request", map[string]any{"machine": "web", "repository": "acme/docs", "head": "a", "base": "main", "title": "x"}); !isErr || !strings.Contains(fmt.Sprint(body), "its team was given it to read") {
 		t.Fatalf("one it reads: %v", body)
+	}
+}
+
+// list_code and list_team_repositories ask what the hosted server asks - GET /v1/code, a connection's repositories, a team's - and
+// answer the API's own JSON as it gives it on, its keys in the API's order: an agent reads the same through either. A team is found
+// by its id or its name; an id that could name another route is refused before anything is asked; nothing says a token.
+func TestListCodeAndATeamsRepositoriesAskWhatTheHostedServerAsks(t *testing.T) {
+	f := fakeapi.New(t)
+	team := f.Project()
+	conn, gitlab := fmt.Sprintf("code_%026d", 1), fmt.Sprintf("code_%026d", 2)
+	other := fmt.Sprintf("prj_%026d", 7)
+	f.Code = api.Code{Object: "code", GitHub: true, Connections: []api.CodeConnection{
+		{Object: "code_connection", ID: conn, Provider: "github", Host: "github.com", Name: "acme", AddedAt: "2026-12-01T10:00:00Z"},
+		{Object: "code_connection", ID: gitlab, Provider: "gitlab", Host: "gitlab.com", Name: "team", AddedAt: "2026-12-02T10:00:00Z"},
+	}, Grants: []api.CodeGrant{
+		{Object: "code_grant", ID: "cg_1", Project: team, Connection: conn, Host: "github.com", Repo: "acme/api", Access: "write", GrantedAt: "2026-12-03T10:00:00Z"},
+		{Object: "code_grant", ID: "cg_2", Project: other, Connection: gitlab, Host: "gitlab.com", Repo: "team/site", Access: "read", GrantedAt: "2026-12-03T11:00:00Z"},
+	}}
+	f.Repos = []api.CodeRepo{{Object: "code_repo", Repo: "acme/api", Host: "github.com", Connection: conn},
+		{Object: "code_repo", Repo: "acme/docs", Host: "github.com", Connection: conn}, {Object: "code_repo", Repo: "team/site", Host: "gitlab.com", Connection: gitlab}}
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	asked := func() []string {
+		var out []string
+		for _, r := range f.Requests() {
+			if strings.HasPrefix(r.Path, "/v1/code") || strings.HasPrefix(r.Path, "/v1/projects") {
+				if r.Header.Get(api.HeaderAgent) != "wm-mcp" {
+					t.Fatalf("%s %s is not marked as an agent's", r.Method, r.Path)
+				}
+				out = append(out, r.Method+" "+r.Path)
+			}
+		}
+		return out
+	}
+
+	if isErr, text := s.toolText(2, "list_code", map[string]any{}); isErr || text != compact(f.Code) || strings.Contains(text, "token") {
+		t.Fatalf("the account's code: %s", text)
+	}
+	if isErr, text := s.toolText(3, "list_code", map[string]any{"connection": conn}); isErr ||
+		text != compact(map[string]any{"object": "list", "data": f.Repos[:2], "next": nil}) {
+		t.Fatalf("a connection's repositories: %s", text)
+	}
+	mine := compact(map[string]any{"object": "list", "data": f.Code.Grants[:1]})
+	for i, which := range []string{team, "Default", "default"} {
+		if isErr, text := s.toolText(4+i, "list_team_repositories", map[string]any{"team": which}); isErr || text != mine {
+			t.Fatalf("the team's repositories, by %s: %s", which, text)
+		}
+	}
+	want := []string{"GET /v1/code", "GET /v1/code/connections/" + conn + "/repos", "GET /v1/projects/" + team + "/code", "GET /v1/projects",
+		"GET /v1/projects/" + team + "/code", "GET /v1/projects", "GET /v1/projects/" + team + "/code"}
+	if got := asked(); !slices.Equal(got, want) {
+		t.Fatalf("asked %v", got)
+	}
+	// what is missing, and an id that could name another route, said before anything is asked; a refusal as the API said it
+	for i, c := range []struct {
+		tool         string
+		args         map[string]any
+		code, detail string
+	}{
+		{"list_team_repositories", map[string]any{}, "invalid_request", "say which team: its id (prj_...) or its name"},
+		{"list_team_repositories", map[string]any{"team": " "}, "invalid_request", "say which team: its id (prj_...) or its name"},
+		{"list_code", map[string]any{"connection": "code_1/../x"}, "invalid_request", `"code_1/../x" is not a connection id`},
+	} {
+		if e := s.refused(10+i, c.tool, c.args); e["code"] != c.code || e["detail"] != c.detail || e["status"] != nil {
+			t.Fatalf("%s %v: %v", c.tool, c.args, e)
+		}
+	}
+	if got := asked(); len(got) != len(want) {
+		t.Fatalf("asked %v", got[len(want):])
+	}
+	if e := s.refused(20, "list_team_repositories", map[string]any{"team": "nope"}); e["code"] != "not_found" || e["detail"] != `no project has the id or name "nope"` {
+		t.Fatalf("a team not there: %v", e)
+	}
+	if e := s.refused(21, "list_team_repositories", map[string]any{"team": other}); e["code"] != "not_found" || e["status"] != 404.0 || e["detail"] != "no such project" {
+		t.Fatalf("a team of another's: %v", e)
+	}
+}
+
+// ask_for_repository asks what the hosted server asks - POST /v1/requests, kind repo, for a team found by its id or its name, read
+// unless write is asked - and answers the request as the API gives it on, with what comes next. What is missing is said before
+// anything is asked; a team of another's is no such team, as the API says it.
+func TestAskForRepositoryAsksWhatTheHostedServerAsks(t *testing.T) {
+	f := fakeapi.New(t)
+	team := f.Project()
+	other := fmt.Sprintf("prj_%026d", 7)
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	posted := func() []map[string]any {
+		var out []map[string]any
+		for _, r := range f.Requests() {
+			if r.Method != http.MethodPost || r.Path != "/v1/requests" {
+				continue
+			}
+			if r.Header.Get(api.HeaderAgent) != "wm-mcp" {
+				t.Fatalf("POST /v1/requests is not marked as an agent's")
+			}
+			var body map[string]any
+			if err := json.Unmarshal(r.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, body)
+		}
+		return out
+	}
+	waits := "The team is not given it yet: the ask waits for your person's own OK, signed in to the dashboard at " +
+		"https://app.wheelmachine.ai/requests, then for a full manager of the team, an owner or an admin. list_team_repositories shows it once it is given."
+	for i, c := range []struct {
+		args, sent map[string]any
+	}{
+		{map[string]any{"team": team, "repo": "acme/api"}, map[string]any{"kind": "repo", "team": team, "repo": "acme/api", "access": "read"}},
+		{map[string]any{"team": "Default", "repo": " acme/docs ", "access": "write", "connection": "code_1", "why": "to ship the docs"},
+			map[string]any{"kind": "repo", "team": team, "repo": "acme/docs", "access": "write", "connection": "code_1", "why": "to ship the docs"}},
+	} {
+		isErr, text := s.toolText(2+i, "ask_for_repository", c.args)
+		q := f.Asks[len(f.Asks)-1]
+		if want := strings.TrimSuffix(compact(q), "}") + `,"note":` + compact(waits) + "}"; isErr || text != want || q.Kind != "repo" {
+			t.Fatalf("asked %v:\n%s\nthe API answered:\n%s", c.args, text, want)
+		}
+		if got := posted(); len(got) != i+1 || !reflect.DeepEqual(got[i], c.sent) {
+			t.Fatalf("sent %v", got)
+		}
+	}
+	for i, c := range []struct {
+		args   map[string]any
+		detail string
+	}{
+		{map[string]any{"repo": "acme/api"}, "say which team: its id (prj_...) or its name"},
+		{map[string]any{"team": team, "repo": " "}, "say which repository: its path on its host, such as acme/api"},
+		{map[string]any{"team": team, "repo": "acme/api", "access": "admin"}, "access is read or write"},
+	} {
+		if e := s.refused(10+i, "ask_for_repository", c.args); e["code"] != "invalid_request" || e["detail"] != c.detail || e["status"] != nil {
+			t.Fatalf("%v: %v", c.args, e)
+		}
+	}
+	if got := posted(); len(got) != 2 {
+		t.Fatalf("sent %v", got[2:])
+	}
+	if e := s.refused(20, "ask_for_repository", map[string]any{"team": other, "repo": "acme/api"}); e["code"] != "not_found" || e["status"] != 404.0 ||
+		e["detail"] != "no such team" {
+		t.Fatalf("a team of another's: %v", e)
+	}
+}
+
+// make_repository makes what the hosted server makes - POST /v1/code/connections/{id}/repos with its name, private unless false is
+// given, the team as it is named and write unless read is asked - with an idempotency key, and answers the repository made as the
+// API gives it on. What is missing is said before anything is asked; a connection of another's is no such connection, and a name
+// taken is refused, as the API says them.
+func TestMakeRepositoryMakesWhatTheHostedServerMakes(t *testing.T) {
+	f := fakeapi.New(t)
+	f.Code = api.Code{GitHub: true, Connections: []api.CodeConnection{{ID: "code_1", Provider: "github", Host: "github.com", Name: "acme"}}}
+	s := start(t, connectTo(f))
+	s.initialize("2025-11-25")
+	posted := func() []map[string]any {
+		var out []map[string]any
+		for _, r := range f.Requests() {
+			if r.Method != http.MethodPost || !strings.HasPrefix(r.Path, "/v1/code/connections/") {
+				continue
+			}
+			if r.Header.Get(api.HeaderAgent) != "wm-mcp" || r.Header.Get("Idempotency-Key") == "" {
+				t.Fatalf("%s is not marked as an agent's, or has no idempotency key", r.Path)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(r.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, body)
+		}
+		return out
+	}
+	for i, c := range []struct {
+		args, sent map[string]any
+	}{
+		{map[string]any{"connection": "code_1", "name": "billing"}, map[string]any{"name": "billing", "private": true, "access": "write"}},
+		{map[string]any{"connection": " code_1 ", "name": " site ", "team": " Default ", "private": false, "access": "read", "description": "The site."},
+			map[string]any{"name": "site", "private": false, "access": "read", "project": "Default", "description": "The site."}},
+	} {
+		isErr, text := s.toolText(2+i, "make_repository", c.args)
+		if len(f.Made) != i+1 || isErr || text != compact(f.Made[i]) {
+			t.Fatalf("made with %v:\n%s", c.args, text)
+		}
+		if got := posted(); len(got) != i+1 || !reflect.DeepEqual(got[i], c.sent) {
+			t.Fatalf("sent %v", got)
+		}
+	}
+	for i, c := range []struct {
+		args   map[string]any
+		detail string
+	}{
+		{map[string]any{"name": "billing"}, "say which connection: its id (code_...), as list_code lists them"},
+		{map[string]any{"connection": "code_1", "name": " "}, "say the new repository's name"},
+		{map[string]any{"connection": "code_1", "name": "x", "access": "admin"}, "access is read or write"},
+		{map[string]any{"connection": "code_1/../x", "name": "x"}, `"code_1/../x" is not a connection id`},
+	} {
+		if e := s.refused(10+i, "make_repository", c.args); e["code"] != "invalid_request" || e["detail"] != c.detail || e["status"] != nil {
+			t.Fatalf("%v: %v", c.args, e)
+		}
+	}
+	if got := posted(); len(got) != 2 {
+		t.Fatalf("sent %v", got[2:])
+	}
+	if e := s.refused(20, "make_repository", map[string]any{"connection": "code_9", "name": "x"}); e["code"] != "not_found" || e["status"] != 404.0 ||
+		e["detail"] != "no such connection" {
+		t.Fatalf("a connection of another's: %v", e)
+	}
+	if e := s.refused(21, "make_repository", map[string]any{"connection": "code_1", "name": "billing"}); e["code"] != "conflict" || e["status"] != 409.0 ||
+		e["detail"] != "acme has a repository called billing already: give the new one another name" {
+		t.Fatalf("a name taken: %v", e)
 	}
 }
 

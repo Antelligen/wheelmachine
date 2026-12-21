@@ -198,6 +198,18 @@ func ciTools() []tool {
 			object([]string{"repo"}, pCIRepo,
 				`"days":{"type":"integer","minimum":1,"maximum":31,"default":7,"description":"How many days, today among them."}`),
 			reads, listCIDays),
+		define("list_ci_runners", "List a repository's runners",
+			`A repository's runners, the oldest first: each one the computers of its person's own - a laptop, a server, a sandbox anywhere - that link with its token to do part of the work of the repository's runs. Each says its id, its name and when it was made, how many of its computers are linked now and how many of those are busy, when one of them last linked or its link ended (seen_at), and each computer as it said itself as it linked: its own id, its version of wm, its system, processors, memory and free disk, how long it has been linked (linked_s), and ci_run - the run whose work it does now, null while it is free. While a runner's computers are linked and free, the repository's runs give them part of their work by themselves. It never says a token: a person makes a runner with wm ci runners add, keeps its token in a file or as WM_CI_RUNNER_TOKEN, and starts wm ci runner --token-file <file> on each computer. An agent never makes or withdraws a runner, and no tool's answer holds a token: it asks for one with ask_for_ci_runner, its person approves, and the computer that is to do the work takes the token itself. Answers {"object":"list","data":[...]}.`,
+			object([]string{"repo"}, pCIRepo),
+			reads, listCIRunners),
+		define("ask_for_ci_runner", "Ask for a runner",
+			`Ask your person for a runner of a repository: a computer of their own - a laptop, a server, a sandbox anywhere - that takes part of the work of the repository's runs. The ask waits for their approval on the dashboard's Requests page - in an organisation, then for an owner's or an admin's - and nothing is made before. Answers the ask, with its claim: its code, shown in this answer alone, and the one command to run on the computer that is to do the work, WM_CI_RUNNER_CLAIM=<code> wm ci runner, which waits for the approval, takes the runner's token itself and links; no answer to you holds the token, and wm never shows it. Keep the code to that computer: the first computer that runs it is the only one that can take the token, and your person sees its name on the Requests page. In wm-mcp, start_ci_runner asks and starts it on the computer wm-mcp runs on instead.`,
+			object([]string{"repo"}, pCIRepo, pCIRunnerName, pCIRunnerWhy),
+			makes, askForCIRunner),
+		define("start_ci_runner", "Start a runner here",
+			`Ask your person for a runner of a repository, as ask_for_ci_runner asks, and start it on the computer wm-mcp runs on, in the background: wm ci runner, working in a folder of its own under the home folder, waits for your person's approval on the dashboard's Requests page, takes the runner's token itself and links by itself, and goes on once wm-mcp ends. Neither the ask's code nor the runner's token is ever shown. Answers the ask's id and state, the runner's folder, and log: the file it writes what it does to. Linux and macOS.`,
+			object([]string{"repo"}, pCIRepo, pCIRunnerName, pCIRunnerWhy),
+			makes, startCIRunner),
 		define("list_cd_environments", "List environments",
 			`What is live where: each environment of the repositories set up for CI - its address, its live release (its commit, the copy it runs in, who made it), the releases kept to roll back to, and those waiting for a person's approval. Answers {"environments":[...]}.`,
 			object(nil, `"repo":{"type":"string","description":"Only this repository's: its CI id (ci_...) or its path."}`),
@@ -233,6 +245,9 @@ const (
 	pCIAfter = `"after":{"type":"string","description":"The next of the page before."}`
 	// a pull request of a repository's, by its number
 	pCIPull = `"pull":{"type":"integer","minimum":1,"description":"The pull request's number."}`
+	// a runner asked for: its name, and why, for the person who approves it
+	pCIRunnerName = `"name":{"type":"string","maxLength":64,"description":"The runner's name: runner when left out."}`
+	pCIRunnerWhy  = `"why":{"type":"string","maxLength":280,"description":"Words for the person who approves it."}`
 	// an environment of CD's, and what is put live in it
 	pCDEnvironment = `"environment":{"type":"string","minLength":1,"description":"The environment's name, such as staging or production, or its id (cde_...)."}`
 	pCDSource      = `"commit":{"type":"string","description":"A commit's full hash."},` +
@@ -1328,6 +1343,26 @@ func listCIDays(ctx context.Context, c *api.Client, a *listCIDaysArgs) (any, err
 	}
 	return answered(ctx, false, func(ctx context.Context) error {
 		_, err := c.CIDays(ctx, id, a.Days)
+		return err
+	})
+}
+
+// What list_ci_runners reads: a repository's runners of its person's own, and the computers linked with each.
+type listCIRunnersArgs struct {
+	Repo string `json:"repo"`
+}
+
+func (a *listCIRunnersArgs) check() error { return needCIRepo(a.Repo) }
+
+// A repository's runners, by GET /v1/ci/repos/{id}/runners, as the hosted server reads them. The API says no runner's token there:
+// a token is in the answer that made its runner alone, which a person asks for, never an agent.
+func listCIRunners(ctx context.Context, c *api.Client, a *listCIRunnersArgs) (any, error) {
+	id, err := findCIRepo(ctx, c, strings.TrimSpace(a.Repo))
+	if err != nil {
+		return nil, err
+	}
+	return answered(ctx, true, func(ctx context.Context) error {
+		_, err := c.CIRunners(ctx, id)
 		return err
 	})
 }

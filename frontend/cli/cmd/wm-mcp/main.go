@@ -30,7 +30,7 @@ Tools: search_docs, list_machines, create_machine, get_machine, run_command, rea
 pause_machine, start_machine, stop_machine, fork_machine, backup_machine, list_backups,
 delete_machine, list_regions, list_sizes, list_secrets, give_secrets, set_network, list_apps, list_new_machine_apps, set_new_machine_app,
 turn_app_on, turn_app_off, show_app, open_app, take_screenshot, use_screen, list_repositories,
-open_pull_request, whoami.
+open_pull_request, list_code, list_team_repositories, ask_for_repository, make_repository, whoami.
 `
 
 func main() {

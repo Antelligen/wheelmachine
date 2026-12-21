@@ -67,6 +67,10 @@ type Server struct {
 	RunnerToken string
 	RunnerLinks []RunnerLink
 	runners     runnerFake
+	// RunnerAskWaits is how many claims of a runner asked for are answered waiting before its person approves the ask, as they would
+	// meanwhile on the dashboard; RunnerClaimWaitS, the wait each of those answers says (ci_runners.go)
+	RunnerAskWaits   int
+	RunnerClaimWaitS float64
 	// CD's environments, releases and previews (cd.go)
 	cd cdFake
 	// settings files: repositories' files, what live versions read, and the checks asked (deploy_config.go)
@@ -108,9 +112,11 @@ type Server struct {
 	Sizes api.SizeList
 	// AgentRules is what GET /v1/rules answers: what each product lets agents do, a product the key does not reach named alone
 	AgentRules api.Rules
-	// Code is what GET /v1/code answers; Repos what a connection reaches; PUT /v1/projects/{id}/code gives a team one
+	// Code is what GET /v1/code answers; Repos what a connection reaches; PUT /v1/projects/{id}/code gives a team one; Made
+	// each repository POST /v1/code/connections/{id}/repos made, as it was answered, the newest last
 	Code  api.Code
 	Repos []api.CodeRepo
+	Made  []api.RepoMade
 	// MachineRepos is what GET /v1/machines/{id}/repositories answers of any machine, and the branches it says are
 	// protected; Pulls each pull request asked of POST /v1/machines/{id}/pull-requests, by the machine's id. One of a
 	// repository a machine reaches on GitHub opens; on GitLab it answers the push that opens one. MachineRepos says which,
@@ -431,9 +437,11 @@ func New(t testing.TB) *Server {
 		"GET /v1/machines/{id}/repositories":   s.machineRepos,
 		"POST /v1/machines/{id}/pull-requests": s.openPull,
 
-		"GET /v1/code":                        s.code,
-		"GET /v1/code/connections/{id}/repos": s.codeRepos,
-		"PUT /v1/projects/{id}/code":          s.grantCode,
+		"GET /v1/code":                         s.code,
+		"GET /v1/code/connections/{id}/repos":  s.codeRepos,
+		"POST /v1/code/connections/{id}/repos": s.makeRepo,
+		"GET /v1/projects/{id}/code":           s.teamCode,
+		"PUT /v1/projects/{id}/code":           s.grantCode,
 
 		"GET /v1/folders":               s.listFolders,
 		"GET /v1/folders/{id}/list":     s.listFolder,
@@ -628,7 +636,8 @@ func (s *Server) front(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-Id", id)
 		// a program signing in has no key yet, a link needs none, and a runner's computer's link has its runner's token
 		open := r.Method == http.MethodPost && (r.URL.Path == "/v1/login/devices" || r.URL.Path == "/v1/login/devices/token") ||
-			strings.HasPrefix(r.URL.Path, "/v1/transfers/") || r.URL.Path == "/v1/ci/runners/link"
+			strings.HasPrefix(r.URL.Path, "/v1/transfers/") || r.URL.Path == "/v1/ci/runners/link" ||
+			r.Method == http.MethodPost && r.URL.Path == "/v1/ci/runners/claim"
 		if !open && r.Header.Get("Authorization") != "Bearer "+s.Key {
 			refuse(w, r, Refusal{Status: 401, Code: "unauthorized", Detail: "this key is not known"})
 			return
@@ -1831,16 +1840,16 @@ func (s *Server) personName() api.PersonName {
 func (s *Server) listRequests(w http.ResponseWriter, r *http.Request) {
 	open := r.URL.Query().Get("open") == "true"
 	kind := r.URL.Query().Get("kind")
-	if kind != "" && kind != api.RequestDeploy {
-		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "kind is deploy, or left out for forks and hand-offs"})
+	if kind != "" && kind != api.RequestDeploy && kind != api.RequestRunner {
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "kind is deploy or runner, or left out for forks and hand-offs"})
 		return
 	}
 	s.mu.Lock()
 	out := []api.Request{}
 	for i := len(s.Asks) - 1; i >= 0; i-- {
 		q := s.Asks[i]
-		// (agents' calls on Deploy with ?kind=deploy alone; forks and hand-offs without it)
-		if (q.Kind == api.RequestDeploy) != (kind == api.RequestDeploy) {
+		// (agents' calls on Deploy with ?kind=deploy alone, runners asked for with ?kind=runner alone; forks and hand-offs without)
+		if kind == "" && (q.Kind == api.RequestDeploy || q.Kind == api.RequestRunner) || kind != "" && q.Kind != kind {
 			continue
 		}
 		if !open || q.State == "waiting" || q.State == "approved" {
@@ -1875,6 +1884,14 @@ func (s *Server) askRequest(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in, false) {
 		return
 	}
+	if in.Kind == api.RequestRepo {
+		s.askRepo(w, r, body, in)
+		return
+	}
+	if in.Kind == api.RequestRunner {
+		s.askRunner(w, r, body, in)
+		return
+	}
 	if in.Kind != api.RequestFork && in.Kind != api.RequestHandOff {
 		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: `kind is "fork" or "hand_off"`})
 		return
@@ -1887,6 +1904,38 @@ func (s *Server) askRequest(w http.ResponseWriter, r *http.Request) {
 		q := api.Request{ID: s.newID("rq_"), Object: "request", Kind: in.Kind, Way: "ask", Holder: api.PersonName{ID: in.Of, Name: in.Of},
 			Receiver: asker, AskedBy: asker, Why: in.Why, State: "waiting", WaitingOn: &api.WaitingOn{Who: "asker", Name: &asker.Name},
 			CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour)}
+		s.Asks = append(s.Asks, q)
+		return 201, q, nil
+	})
+}
+
+// askRepo is a repository asked for a team (kind repo), as the API takes one from a key: of a team it knows, waiting for the OK of
+// the person who made the key - whether a connection reaches it is not looked at as it is asked.
+func (s *Server) askRepo(w http.ResponseWriter, r *http.Request, body []byte, in api.RequestAsk) {
+	switch {
+	case in.Team == "" || in.Repo == "" || in.Access == "":
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "team, repo and access (read or write) are each required"})
+		return
+	case in.Access != "read" && in.Access != "write":
+		refuse(w, r, Refusal{Status: 400, Code: "invalid_request", Detail: "access is read or write"})
+		return
+	}
+	s.once(w, r, body, func() (int, any, *Refusal) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.projectAt(in.Team) < 0 {
+			return 0, nil, &Refusal{Status: 404, Code: "not_found", Detail: "no such team"}
+		}
+		now := s.Now().UTC()
+		asker := s.personName()
+		team, repo, access := in.Team, in.Repo, in.Access
+		q := api.Request{ID: s.newID("rq_"), Object: "request", Kind: api.RequestRepo, Way: "team", Holder: asker, Receiver: asker, AskedBy: asker,
+			FromTeam: &team, Why: in.Why, State: "waiting", WaitingOn: &api.WaitingOn{Who: "asker", Name: &asker.Name}, CreatedAt: now,
+			ExpiresAt: now.Add(24 * time.Hour), Repo: &repo, Access: &access}
+		if in.Connection != "" {
+			connection := in.Connection
+			q.Connection = &connection
+		}
 		s.Asks = append(s.Asks, q)
 		return 201, q, nil
 	})
@@ -1914,7 +1963,8 @@ func (s *Server) DecideDeploy(id string, approve bool) bool {
 }
 
 // Approve is the OK of the person who made the key, of a request waiting for it, as they give it signed in to the dashboard: an ask then waits
-// for its holder's pick; a member's fork of their own machine for a full manager; a hand-off for a manager when GivesWait,
+// for its holder's pick; a member's fork of their own machine, and a repository asked for a team, for a full manager; a
+// hand-off for a manager when GivesWait,
 // else it is carried out - a fork made for its receiver, or the machine theirs. False when no request of that id waits
 // for the person who made the key.
 func (s *Server) Approve(id string) bool {
@@ -1929,7 +1979,8 @@ func (s *Server) Approve(id string) bool {
 		case q.Way == "ask":
 			name := q.Holder.Name
 			q.WaitingOn = &api.WaitingOn{Who: "holder", Name: &name}
-		case s.GivesWait, q.Kind == api.RequestFork && q.Holder.ID == q.Receiver.ID:
+		case s.GivesWait, q.Kind == api.RequestFork && q.Holder.ID == q.Receiver.ID, q.Kind == api.RequestRepo:
+			// (a repository asked for a team waits for a full manager of it, an owner or an admin, as a member's fork does)
 			q.WaitingOn = &api.WaitingOn{Who: "manager"}
 		default:
 			q.State, q.WaitingOn, q.DoneAt = "done", nil, &now
@@ -3297,6 +3348,80 @@ func (s *Server) codeRepos(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reply(w, 200, map[string]any{"object": "list", "data": data, "next": nil})
+}
+
+// POST /v1/code/connections/{id}/repos: a repository made on one of the connections set, and given at once to the team
+// named - or, left out, to prj_d - to push too unless access says read; a name taken is refused, as the API refuses it.
+func (s *Server) makeRepo(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var in struct {
+		Name        string  `json:"name"`
+		Private     *bool   `json:"private"`
+		Description *string `json:"description"`
+		Project     string  `json:"project"`
+		Access      string  `json:"access"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	s.once(w, r, body, func() (int, any, *Refusal) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var cn *api.CodeConnection
+		for i := range s.Code.Connections {
+			if s.Code.Connections[i].ID == r.PathValue("id") {
+				cn = &s.Code.Connections[i]
+			}
+		}
+		if cn == nil {
+			return 0, nil, &Refusal{Status: 404, Code: "not_found", Detail: "no such connection"}
+		}
+		if in.Name == "" || strings.ContainsAny(in.Name, "/ ") {
+			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "name is the new repository's name"}
+		}
+		if cn.Provider == "bitbucket" {
+			return 0, nil, &Refusal{Status: 400, Code: "invalid_request", Detail: "a repository on Bitbucket is made on Bitbucket: Wheelmachine reads Bitbucket and writes nothing to it"}
+		}
+		repo := cn.Name + "/" + in.Name
+		for _, rp := range s.Repos {
+			if rp.Connection == cn.ID && strings.EqualFold(rp.Repo, repo) {
+				return 0, nil, &Refusal{Status: 409, Code: "conflict", Detail: cn.Name + " has a repository called " + in.Name + " already: give the new one another name"}
+			}
+		}
+		team, access := in.Project, in.Access
+		if team == "" {
+			team = "prj_d"
+		}
+		if access == "" {
+			access = "write"
+		}
+		s.Repos = append(s.Repos, api.CodeRepo{Object: "code_repo", Repo: repo, Host: cn.Host, Connection: cn.ID})
+		g := api.CodeGrant{Object: "code_grant", ID: s.newID("cg_"), Project: team, Connection: cn.ID, Host: cn.Host, Repo: repo, Access: access}
+		s.Code.Grants = append(s.Code.Grants, g)
+		made := api.RepoMade{Object: "code_repo_made", Connection: cn.ID, Host: cn.Host, Repo: repo, URL: "https://" + cn.Host + "/" + repo,
+			Private: in.Private == nil || *in.Private, Grant: &g}
+		s.Made = append(s.Made, made)
+		return 201, made, nil
+	})
+}
+
+// GET /v1/projects/{id}/code: the repositories given to a team, of those set; a team not there is no such project.
+func (s *Server) teamCode(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	found := s.projectAt(r.PathValue("id")) >= 0
+	data := []api.CodeGrant{}
+	for _, g := range s.Code.Grants {
+		if g.Project == r.PathValue("id") {
+			data = append(data, g)
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		refuse(w, r, Refusal{Status: 404, Code: "not_found", Detail: "no such project"})
+		return
+	}
+	reply(w, 200, map[string]any{"object": "list", "data": data})
 }
 
 // PUT /v1/projects/{id}/code: a repository given to a team.

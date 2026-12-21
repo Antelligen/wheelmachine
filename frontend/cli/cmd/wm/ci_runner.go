@@ -29,7 +29,12 @@ import (
 const ciRunnerAbout = "Link this computer to a CI repository's runner of your own: the repository's runs give it a share of their " +
 	"steps at a time, for as long as it stays linked. Make the runner first with wm ci runners add <repo>, which shows its token " +
 	"once. Give the token here in " + envRunnerToken + ", or on the first line of a file named by --token-file - never on the " +
-	"command line, where anyone on this computer can read it. The computer needs git and Python 3. It works in your home folder, " +
+	"command line, where anyone on this computer can read it. Or, for a runner asked for (wm ci runners ask, or an agent's ask), " +
+	"give the ask's code in " + envRunnerClaim + " - " + envRunnerClaim + "=<code> wm ci runner - or on the first line of a " +
+	"file named by --claim-file (--claim takes it too, where anyone on this computer can read it): it waits for a person to " +
+	"approve the ask on the dashboard's Requests page, takes the runner's token once, keeps it in a file only you can read under " +
+	"wm's own folder, and links with it - the token is never shown. The first computer that claims the code is the only one that " +
+	"can take the token, and the Requests page names it. The computer needs git and Python 3. It works in your home folder, " +
 	"as a computer made for it does: on a computer you use yourself, give it a folder of its own with --dir. Commands it runs see " +
 	"that folder as their home, and none of this program's environment but where programs are, the language and the time zone, " +
 	"a proxy and where tools are installed. It links again by itself when its link drops, and stops when the runner is withdrawn. " +
@@ -62,8 +67,12 @@ const (
 )
 
 func (a *app) ciRunner(ctx context.Context, args []string) error {
-	fs := a.flags("ci runner", "wm ci runner [--token-file <file>] [--dir <folder>] [--id <name>]", ciRunnerAbout)
+	fs := a.flags("ci runner", "wm ci runner [--token-file <file> | --claim-file <file>] [--dir <folder>] [--id <name>]", ciRunnerAbout)
 	tokenFile := fs.String("token-file", "", "a `file` whose first line is the runner's token (wmcr_...), read in place of "+envRunnerToken)
+	claim := fs.String("claim", "", "the `code` (wmcc_...) of a runner asked for: wait for its approval, then take its token once and link "+
+		"(where anyone on this computer can read it: "+envRunnerClaim+" or --claim-file keep it to you)")
+	claimFile := fs.String("claim-file", "", "a `file` whose first line is the code of a runner asked for, read in place of --claim and "+
+		envRunnerClaim)
 	dir := fs.String("dir", "", "the folder it works in (your home folder when left out)")
 	id := fs.String("id", "", "this computer's name among the runner's computers: letters, digits, '.', '_' and '-' (its host's\nname and a few letters when left out)")
 	words, err := parse(fs, args)
@@ -72,6 +81,21 @@ func (a *app) ciRunner(ctx context.Context, args []string) error {
 	}
 	if err := count(words, 0, 0, ""); err != nil {
 		return err
+	}
+	code, err := a.runnerClaimCode(*claim, *claimFile)
+	if err != nil {
+		return err
+	}
+	if code != "" && *tokenFile != "" {
+		return usagef("give the runner's token with --token-file, or the code of a runner asked for in " + envRunnerClaim +
+			" or with --claim-file: not both")
+	}
+	if code != "" {
+		// (a runner asked for: its token claimed once it is approved, kept in a file of its own, and read from there as
+		// --token-file reads one - ci_runner_claim.go)
+		if *tokenFile, err = a.claimRunner(ctx, code); err != nil {
+			return err
+		}
 	}
 	tok, err := a.runnerToken(*tokenFile)
 	if err != nil {

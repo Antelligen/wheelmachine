@@ -134,6 +134,14 @@ tags:
       rest after; a step whose inputs are all as they were when it last passed is not run again. Results show on GitHub as a
       check run and on GitLab as a commit status, with the failing line. A failed run's copy is kept for 30 minutes for you
       or an agent to open. A run is charged by the second for what it uses; its worker, at its size's price while it runs.
+  - name: CD
+    description: |
+      What your repository runs where: each pull request's preview - a running copy of its app at its head, said on
+      the pull request and removed at merge - and each environment's live release, at an address that stays as releases come and
+      go. A promotion makes a release of a commit on a live copy of the repository's warm CI worker, and points the environment's
+      address at it once it answers; the release before is kept, its copy paused, so that a roll back takes seconds.
+      Production waits for a person's approval by default, and whatever an agent asks waits for a person: approving is a
+      person's, signed in. CD's copies are charged by the second while they run, at their size's price.
   - name: Deploy
     description: |
       Put an app on the internet from a repository on GitHub, GitLab or Bitbucket, the https address of a public
@@ -781,22 +789,25 @@ paths:
     get:
       tags: [Organisations]
       operationId: listRequests
-      summary: The requests to fork a machine for someone, or hand it off
+      summary: The requests to fork a machine for someone, hand it off, or give a team a repository
       description: |
         Newest first: those you asked, those of machines you hold, those that would give you a machine - and to a
         manager of a team, those of the machines they reach in it, never an owner's or an admin's; to owners and admins,
-        every one. A key limited to projects lists those of its projects alone. With `kind` `deploy`, agents' calls that
-        their person's rules made wait for approval (`GET /v1/deploy/rules`), in a person's own account too: in an
-        organisation, those of agents of yours and of deployments you see, and every one to owners and admins. Without
-        `kind`, it needs the `cloud:machines:read` scope; with `kind` `deploy`, `cloud:deployments:read`; with `kind` `database`,
-        `cloud:databases:read`.
+        every one. Asks for a repository for a team (`kind` `repo`) are listed to the person who asked and to those who
+        decide them: the team's full managers, owners and admins. A key limited to projects lists those of its projects
+        alone. With `kind` `deploy`, agents' calls that their person's rules made wait for approval (`GET /v1/deploy/rules`),
+        in a person's own account too: in an organisation, those of agents of yours and of deployments you see, and every
+        one to owners and admins. With `kind` `runner`, the runners asked for CI repositories (`POST /v1/requests` with
+        `kind` `runner`), in a person's own account too: to the person who asked, and in an organisation to its owners and
+        admins. Without `kind`, it needs the `cloud:machines:read` scope; with `kind` `deploy`, `cloud:deployments:read`; with
+        `kind` `database`, `cloud:databases:read`; with `kind` `runner`, `cloud:ci`.
       parameters:
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/After"
         - name: kind
           in: query
-          description: "`deploy` for agents' calls waiting for approval, or decided; `database` for agents' steps their person decides, waiting, decided or done alone by their rule; left out, forks and hand-offs."
-          schema: { type: string, enum: [deploy, database] }
+          description: "`deploy` for agents' calls waiting for approval, or decided; `database` for agents' steps their person decides, waiting, decided or done alone by their rule; `runner` for runners asked for CI repositories; left out, forks, hand-offs and asks for repositories."
+          schema: { type: string, enum: [deploy, database, runner] }
         - name: open
           in: query
           description: "`true` for those still waiting or being carried out alone."
@@ -817,15 +828,43 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
           description: Only an organisation's machines are handed off (without `kind`)
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+          description: "With `kind` `runner`: CI is not open (`not_open`)"
     post:
       tags: [Organisations]
       operationId: askRequest
-      summary: Ask a teammate for a fork of one of their machines, or for one of them
+      summary: Ask a teammate for a fork of one of their machines, or for one of them; ask for a repository for your team, or for a runner
       description: |
         The teammate you name (`of`) picks which of their machines as they approve. Then it waits for what the team's rules
         need: a manager's OK, or an admin's across teams. Off refuses it, unless you are an owner or admin. Made with a key, it
         first waits for your OK in the dashboard (`waiting_on` `asker`). Asking again while it waits returns the same request.
         It expires after a day.
+
+        With `kind` `repo`, a person of a team - or one who manages it, an owner or an admin - asks that the team be given a
+        repository of the organisation's code (`repo`, its path on its host), to `read` or to `write`. It needs the
+        `cloud:machines:read` scope. Made with a key, an agent's among them, it first waits for your OK in the dashboard; then
+        for a full manager of the team, an owner or an admin, who decide it as they give a team repositories
+        (`PUT /v1/projects/{project_id}/code`). Approved, the team is given the repository with the access asked, every check
+        of that route made again then. Whether a connection reaches the repository is not checked as it is asked: an ask for
+        one that no connection reaches fails once it is approved, with `failure` saying why. Name the connection
+        (`connection`) where more than one reaches the same path. Asking again for the same repository while it waits returns
+        the same request.
+
+        With `kind` `runner`, an agent - or a person, with a key - asks for a runner of a CI repository (`repo`, its CI id or
+        its path, such as `acme/api`), called `name` - `runner` where left out. It needs the `cloud:ci` scope, in a person's
+        own account too, and a program's run asks for nothing else here. Made with a key, an agent's among them, it first
+        waits for your OK, signed in to the dashboard's Requests page; then, in an organisation, for an owner's or an
+        admin's. Signed in, your own OK is given as you ask, and an owner's or an admin's decides it at once. Nothing is made
+        before it is approved; approved, the runner is made as `POST /v1/ci/repos/{ci_repo_id}/runners` makes one, its token
+        known to nobody yet. The answer holds `claim`, in this answer alone: its code, `wmcc_...`, which the computer that is
+        to do the work claims the runner's token with (`POST /v1/ci/runners/claim`), and the one command that does it there,
+        `WM_CI_RUNNER_CLAIM=wmcc_... wm ci runner`, the code in its environment and never on its command line. The first
+        computer to claim it is paired with the ask, and the ask names it (`computer`): approve it only when that is a
+        computer of yours. Keep the code as a secret until it is used: whoever holds it can claim the runner on a computer of
+        theirs, until one is paired. It is kept nowhere, not even for a call sent again with the same `Idempotency-Key`, which
+        is told the ask was made (`409`, `Location` naming it). Each ask is its own, with its own code, and one key, sign-in
+        or agent has 5 asks for runners waiting at most. The ask runs out after a day, and its code with it.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -840,7 +879,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Request" }
         "201":
-          description: The request, waiting
+          description: "The request, waiting; for a runner, with its `claim` in this answer alone"
+          headers:
+            Location:
+              description: "For a runner: the request, `/v1/requests/{request_id}`."
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Request" }
@@ -848,13 +891,16 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403":
           $ref: "#/components/responses/Forbidden"
-          description: Billing holds no machines
+          description: "Billing holds no machines, and is in no team; for a runner, runners of your own are closed to your account (`not_open`); a program's run asks for a runner alone"
         "404":
           $ref: "#/components/responses/NotFound"
-          description: No such teammate, or no such project
+          description: No such teammate, or no such project; for a repository, no such team - one you are not in is not found, in the same words - or no such connection; for a runner, no such CI repository
         "409":
           $ref: "#/components/responses/Conflict"
-          description: Only an organisation's machines are handed off; or your machines are yours already
+          description: Only an organisation's machines are handed off; or your machines are yours already; for a repository, asked in a person's own account, given to the team already with that access, or asked already with another access or connection; for a runner, 5 asks wait already (`limit_reached`), more than one of your CI repositories is at that path - name it by its CI id - or this call asked for its runner already (`Location` names the ask)
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+          description: "For a runner: CI is not open (`not_open`)"
 
   /v1/requests/{request_id}:
     parameters:
@@ -866,7 +912,9 @@ paths:
       description: |
         An agent's call waiting for approval (`kind` `deploy`) is read in a person's own account too, by the agent itself
         among others: its `state`, its `failure`, and `call.status` once it was made. Such a request needs the
-        `cloud:deployments:read` scope, and any other `cloud:machines:read`.
+        `cloud:deployments:read` scope; a runner asked for (`kind` `runner`), seen by the person who asked and those who
+        decide it, `cloud:ci`; and any other `cloud:machines:read`. A runner asked for says the computer its claim is paired
+        with (`computer`) and whether that computer has claimed it (`claimed`), and never its claim's code.
       responses:
         "200":
           description: The request
@@ -885,7 +933,9 @@ paths:
       tags: [Organisations]
       operationId: takeBackRequest
       summary: Withdraw a request you asked, while it waits
-      description: Withdrawing it again answers the request as it is.
+      description: |
+        Withdrawing it again answers the request as it is. A runner asked for (`kind` `runner`) is withdrawn with the
+        `cloud:ci` scope, and its code claims nothing after; any other request with `cloud:machines:write`.
       responses:
         "200":
           description: The request, withdrawn
@@ -913,15 +963,23 @@ paths:
       description: |
         Signed in, by whoever may decide this step: the person who made the key, for one given or asked with a key; its holder,
         for their OK (and, for an ask, picking the machine with `machine`); a manager of the machine's team (any level for a
-        hand-off, a full manager for a fork), an owner or an admin, for a manager's OK; an owner or admin for an admin's. Nobody
-        approves a machine coming to them. Once no step is left, the machine is handed off or forked. If that takes over a
-        minute, the answer says approved and it carries on. Sending the same decision again returns the request as it is now.
+        hand-off, a full manager for a fork or a repository), an owner or an admin, for a manager's OK; an owner or admin for an
+        admin's. Nobody approves a machine coming to them. Once no step is left, the machine is handed off or forked, or the
+        team is given the repository asked. If that takes over a minute, the answer says approved and it carries on. Sending
+        the same decision again returns the request as it is now.
 
         An agent's call waiting for approval (`kind` `deploy`) is decided by a person who could make the call themselves -
         the agent's own person always - and never with a key or by an agent (`403`). Approving it makes the call then, as
         the agent made it, with every check made again: the answer is the request `done`, with `result` and `call.status`;
         or, where the call fails now, `409` (`It was not made: ...`), and the request ends `failed`, saying why in
         `failure`. It is decided once: deciding it again another way is refused (`409`).
+
+        A runner asked for (`kind` `runner`) is decided the same way, signed in and never with a key or by an agent: by the
+        person who made the key it was asked with, then, in an organisation, by an owner or an admin. Before you approve it,
+        see which computer its claim is paired with (`computer`). Approved, the runner is made and the request is `done`, its
+        `result` the runner; the answer never holds a token. Where it cannot be made - its repository no longer set up for CI,
+        holding 64 runners, or whoever asked no longer having it, as they left the account or the key or agent they asked with
+        was taken back - the request ends `failed`, saying why.
       security:
         - session: []
           csrf: []
@@ -8103,6 +8161,1847 @@ paths:
           description: The link was used already
         "429": { $ref: "#/components/responses/TooManyRequests" }
 
+  /v1/ci/repos:
+    get:
+      tags: [CI]
+      operationId: listCIRepos
+      summary: The repositories set up for CI
+      description: |
+        Needs the `cloud:ci` scope. Those you reach: in an organisation, those set up by you, and
+        by the members of the teams you lead; every one for owners and admins. Answers `501` while CI is not open.
+      responses:
+        "200":
+          description: The repositories
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRepoList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CI]
+      operationId: createCIRepo
+      summary: Set a repository up for CI
+      description: |
+        Needs the `cloud:ci` scope. The repository must be given to the team (`project`)
+        from a GitHub or GitLab connection. Answers at once; behind the answer its own worker - held by you,
+        in that team, at the size asked - is made, the repository is cloned there, its dependencies are installed and every
+        step is run once, so that every run starts from warm caches. Follow it with `GET /v1/ci/repos/{ci_repo_id}` until its
+        worker is `ready`. The worker reaches that repository alone, and only to read it; it is given none of your secrets,
+        and runs are given only those named in `secrets`.
+        It is charged by the second while it runs, at its size's price, and it sleeps once idle. A push to the branch it
+        follows brings it up to date. An account sets up at most 50 repositories.
+
+        With no file of settings, CI finds Go modules, JavaScript and TypeScript packages, Python projects and Rust crates,
+        and their usual commands. A file `.wheelmachine/ci.toml` in the repository can say more: `jobs` (how many steps run at
+        once), `[tests] run` and `files`, `[[steps]]` of your own, each a `name`, a `run` and the `inputs` it reads -
+        and, for a step whose result can change with nothing in the repository changed, such as an audit of dependencies,
+        `reuse = false` to run it in every run, or `outside`, a command that prints the version of what it reads from outside
+        the repository, to run it again whenever that changes - and `[[services]]` - a database or a cache in Docker beside the
+        steps, each a `name`, an `image` and its `port`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CIRepoCreate" }
+      responses:
+        "201":
+          description: The repository, its worker being made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRepo" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/PaymentRequired" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such team, or the repository is not given to it
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is set up already, or the account has 50
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: getCIRepo
+      summary: A repository set up for CI, and its worker
+      description: Needs the `cloud:ci` scope.
+      responses:
+        "200":
+          description: The repository
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRepo" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    patch:
+      tags: [CI]
+      operationId: updateCIRepo
+      summary: The secrets a repository's CI runs are given, when it runs by itself, and its settings
+      description: |
+        Needs the `cloud:ci` scope, and to give or take away secrets the `cloud:secrets:write` scope too; in an organisation its
+        owners and admins give secrets and take them away, and change its settings: `timeout`, how long a run may go before it is
+        stopped - failed, its words saying where (`Stopped after 30 min, in go test ./api`); a step's own time limits stay; and
+        `keep`, how long its runs' logs are kept after they end (`7d`, `30d` or `90d`), past which they are deleted and the runs
+        and their results kept. `new_badge` gives its badge a new address, and the one before answers no more. `paused` true
+        pauses it: a push, a pull request or a schedule begins no run of it, and a run asked for is refused (409), until it is
+        false again. `skip_marked` false runs a push whose newest commit's message holds `[skip ci]` or the like, which begins no
+        run while it is true, as it is at first. `cancel_older`, true at first, has a push's or a pull request's run on a branch
+        cancel the runs a push or a pull request began there before it that are still going, each saying the newer commit - never
+        on the branch its worker follows, and never a run asked for by hand or by an agent; false lets them run to their end.
+        `agents_rerun`, true at first, lets agents run its runs again and open a failed run where it failed; false refuses each
+        to an agent (403), naming the setting - a person is never refused, and an agent never changes it. `forks`, `sealed` at
+        first, runs a pull request from a fork sealed - with no secret, none of what the repository's other runs reach, and its
+        pull request's commit alone fetched - and `off` runs none. `first_timers`, `ask` at first, has a first-time contributor's
+        pull request from a fork, and GitHub's Re-run of a fork's pull request asked by someone who may not write to the
+        repository, wait for a person to start them; `run` starts them at once, sealed - refused to an agent (403) while
+        `agents_rerun` is off. `oidc`, true at first, gives each run's steps a token of their own to sign in to AWS, Google Cloud
+        or Azure with no stored key (`GET /v1/ci/oidc/token`) - never a sealed run's; false gives them none, and an agent may turn
+        it off, never on (403). `cpus` is the size of its worker and its runs' copies, Wheelflow's own CI machines, made for CI
+        and CD alone: 2, with 4 GB of memory for each CPU - 2 CPUs and 8 GB - from when its worker is next made warm (a push
+        to its branch, or its refresh); 4 and 8 open later. A repository set up before has 2 GB for each CPU until its `cpus`
+        is said again. `webhook` is an https://
+        address each run's end is sent to, signed under a new secret which this answer's `webhook.secret` says, this once; `""`
+        takes it away, and `webhook_on` is its switch. `alerts` says who is told, and how, when a run fails, is fixed, or its
+        runs can't start: the person who pushed, by e-mail and in a Slack channel, each switch on at first. `schedule` runs the
+        branch its worker follows, at its newest commit, by itself: five fields in UTC (`0 3 * * *`), at most every five
+        minutes; such a run's `why` is `schedule`, and it is given the secrets as a push's run is. One missed while CI was down
+        runs once when it is back.
+
+        Each of `secrets` is the name of a secret of the account's (`PUT /v1/secrets/{name}`), given to every step of a run as an
+        environment variable of that name - a run of a push, of a pull request, or asked at a commit (`POST /v1/ci/runs` with
+        `commit`). A run of a checkout's changes not yet pushed is given none, nor is a pull request's from a fork, which runs
+        sealed, and neither is the repository's worker. A workflow's `pull_request_target` run for a pull request from a fork
+        is given them, as on GitHub, since it runs the default branch's code, not the pull request's; `forks` `off` stops both.
+        A run writes no value of them in its logs: where a step's output shows one, it is written as `***`. One kept outside
+        is given as it is everywhere: its value goes only to the hosts it is for. A run going on keeps what it was started
+        with; the next is given these. `secrets_to`, `all` at first, says which runs get them: `workflows` gives them to the
+        jobs of its workflow files alone, where a step gets only the secrets it names (`${{ secrets.NAME }}`), as on GitHub,
+        and a run of the checks Wheelflow finds gets none. Saying it needs what giving secrets needs.
+
+        `vars` are the repository's variables, as GitHub's repository variables are: `{"NAME": "value"}` sets one, `{"NAME":
+        null}` takes it away, and each not named stays as it is. They are not secret: the repository shows them, and changes
+        them as it changes its other settings. Each run of its workflow files reads them as its `vars` context - in a job's `if`,
+        its name, `runs-on`, `strategy` and `concurrency`, its steps, and the workflow's `concurrency` - and a workflow a job
+        calls reads its caller's; a run of a pull request from a fork reads none. A name is letters, digits and `_`, does not
+        start with a digit or with `GITHUB_`, and is the same in any case: it is kept, and shown, in upper case. A value is 48
+        KiB at most, and a repository has 500 at most, 256 KiB together, names counted with their values. A request that
+        breaks one of these is refused whole (400), naming the variable, and changes nothing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CIRepoUpdate" }
+      responses:
+        "200":
+          description: The repository, with its secrets
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRepo" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    delete:
+      tags: [CI]
+      operationId: deleteCIRepo
+      summary: Stop CI for a repository
+      description: |
+        Needs the `cloud:ci` scope: the person who set it up, and in an organisation its owners and admins and the
+        managers of its team. Its worker is deleted, and so is every copy of its runs that is still kept; a run going is
+        stopped.
+      responses:
+        "204": { description: Stopped }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/refresh:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    post:
+      tags: [CI]
+      operationId: refreshCIRepo
+      summary: Bring its worker up to date now
+      description: |
+        Needs the `cloud:ci` scope; the person who set it up alone. Its worker fetches its branch's newest commit,
+        installs dependencies where a lockfile changed and runs the steps that commit reaches - or is made again, where it
+        failed or was deleted. Answers at once, before its warm begins: its worker may still say `ready`. Wait for it with
+        `GET /v1/ci/repos/{ci_repo_id}/wait`, its `worker.ready_at` here as `ready_after`.
+      responses:
+        "202":
+          description: Begun
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRepo" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/wait:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: waitForCIRepo
+      summary: Wait for its worker to be ready
+      description: |
+        Needs the `cloud:ci` scope. Answers with the repository once its worker is ready - made ready after `ready_after`,
+        where it is given - or failed; or, where they are given, once it differs from what you saw: its `state`, or
+        `steps_done`, how many of its warm's steps had ended. Else after `timeout_s`, as it is then. While its worker is made
+        ready, `worker.warm` says how far it has got.
+      parameters:
+        - name: timeout_s
+          in: query
+          description: The longest to wait.
+          schema: { type: number, minimum: 0, maximum: 120, default: 60 }
+        - name: ready_after
+          in: query
+          description: "Wait for its worker to be made ready after this time: its `worker.ready_at` before a refresh."
+          schema: { type: string, format: date-time }
+        - name: state
+          in: query
+          description: Its worker's state when you last saw it.
+          schema: { type: string }
+        - name: steps_done
+          in: query
+          description: "How many of its warm's steps had ended when you last saw it: `worker.warm.steps_done`."
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: The repository
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRepo" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/gitlab-hook:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: getCIGitLabHook
+      summary: The webhook to add on GitLab
+      description: |
+        Needs the `cloud:ci` scope; the person who set it up alone. For a repository on GitLab: add a webhook on
+        the project at this address, with this secret token, for push events and merge request events. Each push then runs
+        its checks, and each merge request opened or given new commits from a branch of the same project runs them on its
+        newest commit; the result is shown on the commit and the merge request as a status named `wheelflow-ci`, and for a
+        while yet as `wheelmachine-ci` too, its old name, where the connection may write statuses. GitHub needs no webhook: Wheelmachine's GitHub App tells it of every push and
+        pull request.
+      responses:
+        "200":
+          description: Its address and token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIGitLabHook" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is not on GitLab
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CI]
+      operationId: newCIGitLabHook
+      summary: Make its GitLab webhook's token anew
+      description: Needs the `cloud:ci` scope; the person who set it up alone. The token before it no longer works.
+      responses:
+        "200":
+          description: Its address and its new token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIGitLabHook" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is not on GitLab
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/workflows:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: listCIWorkflows
+      summary: Its GitHub workflow files, as Wheelflow reads them
+      description: |
+        Needs the `cloud:ci` scope. A repository on GitHub's workflow files (`.github/workflows/*.yml`), read at its worker's
+        commit, or at `commit`, as GitHub reads them: each file's problems at their lines - GitHub runs no file with one - the
+        events that start it and whether Wheelflow hears them, the inputs a run asked for by hand takes, and its jobs. Each leg
+        of a job's matrix is one check, named as GitHub names it (`test (ubuntu-24.04, 20)`), and says whether it runs here, or
+        why not: on a Mac, on Windows, on Arm or on your own runners, a workflow it calls, or, in a container of its own, a
+        checkout outside its workspace.
+        `secrets_missing` names the secrets a file reads that its runs are not given, and `vars_missing` the vars it reads that
+        the repository does not set (`vars`, `PATCH /v1/ci/repos/{ci_repo_id}`). Until
+        workflows run here, `words` says so, and the checks Wheelflow finds in the repository run instead. A repository on
+        GitLab has none.
+      parameters:
+        - name: commit
+          in: query
+          description: The commit to read them at, by its full hash.
+          schema: { type: string, pattern: "^[0-9a-fA-F]{40}$" }
+      responses:
+        "200":
+          description: Its workflow files
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIWorkflows" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The GitHub connection the repository comes through is gone or suspended
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "502":
+          $ref: "#/components/responses/Unavailable"
+          description: GitHub did not answer, or gave no token to read the repository
+        "503":
+          $ref: "#/components/responses/Unavailable"
+          description: GitHub is not connected here
+
+  /v1/ci/repos/{ci_repo_id}/runners:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: listCIRunners
+      summary: Its runners
+      description: |
+        Needs the `cloud:ci` scope. The repository's runners, the oldest first. A runner is a token that computers of your
+        own - a sandbox of any provider's, a server, a laptop - start `wm ci runner` with, to do the work of the repository's
+        runs in place of Wheelmachine's own machines. Each says how many of its computers are linked now, how many of those
+        do a run's work now, and each of them as it said itself as it linked.
+      responses:
+        "200":
+          description: Its runners
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRunnerList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CI]
+      operationId: createCIRunner
+      summary: Make a runner
+      description: |
+        Needs the `cloud:ci` scope; a person's call, never an agent's, and in an organisation its owners' and admins' alone, as
+        a runner's computers say how the repository's checks went. A runner of the repository's, its token in this answer
+        alone: keep it as a secret. Start `wm ci runner` on each computer that is to do the repository's runs' work, the token
+        in its environment as `WM_CI_RUNNER_TOKEN` or in a file named with `--token-file`, never on its command line - up to
+        100 at once with one token, and 100 over all your account's runners, each doing one run's part at a time. While any of
+        them are linked and free, the repository's runs give them their work, and say each step's result as ever; a pull
+        request's run from a fork never does, nor a run of changes not yet pushed, and runs on Wheelmachine's own machines. A
+        repository has 64 runners at most. Where runners of your own are closed to your account, this is refused (`403`,
+        `not_open`).
+
+        An agent's call - through the hosted MCP server, a program's run, or marked as an agent's with `X-Agent` - makes no
+        runner and is never given a token: it asks for one, as `POST /v1/requests` with `kind` `runner` does, and is
+        answered `202` with the ask, its `claim` in that answer alone, and `Location` naming it. Its person approves it on the
+        dashboard's Requests page, and the computer that is to do the work runs `WM_CI_RUNNER_CLAIM=wmcc_... wm ci runner`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 64, description: "What it is called; `runner` where left out." }
+                why: { type: string, maxLength: 280, description: "For an agent's ask: words for the person who approves it." }
+      responses:
+        "201":
+          description: The runner, with its token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRunner" }
+        "202":
+          description: "An agent's call: the runner asked for, waiting for approval, with its `claim` in this answer alone; nothing is made yet"
+          headers:
+            Location:
+              description: "Its request, `/v1/requests/{request_id}`."
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Request" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "Your role does not allow it; or runners of your own are closed to your account (`not_open`)"
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: "The repository has 64 runners already; for an agent's ask, 5 asks wait already (`limit_reached`), or this call asked for its runner already (`Location` names the ask)"
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/runners/{ci_runner_id}:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+      - $ref: "#/components/parameters/CIRunnerId"
+    delete:
+      tags: [CI]
+      operationId: deleteCIRunner
+      summary: Withdraw a runner
+      description: |
+        Needs the `cloud:ci` scope; a person's call, as making one is. Its token opens nothing after this, and each of its
+        computers' links ends: a run's part one of them was doing is done again elsewhere.
+      responses:
+        "204": { description: Withdrawn }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/badge/{badge}:
+    get:
+      tags: [CI]
+      operationId: getCIBadge
+      summary: A repository's badge
+      description: |
+        No key and no sign-in: the address holds the repository's own token, as its `badge.url` says it. A picture, as SVG, of
+        how the newest run on the branch its worker follows went: `passing`, `failing`, or `running` while it goes; `no runs`
+        before its first. A run of a pull request, a merge request or changes not pushed is not counted, nor one canceled. Read
+        it in a README with the line `badge.markdown` says. `new_badge` (`PATCH /v1/ci/repos/{ci_repo_id}`) makes a new token,
+        and this address then answers no more. Read at most 600 times a minute; its readers may keep it a minute.
+      security: []
+      parameters:
+        - name: badge
+          in: path
+          required: true
+          description: The repository's badge token, then `.svg`.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The picture
+          content:
+            image/svg+xml:
+              schema: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/oidc/{issuer_id}/.well-known/openid-configuration:
+    get:
+      tags: [CI]
+      operationId: getCIOIDCConfiguration
+      summary: An account's sign-in issuer
+      description: |
+        No key and no sign-in: what a cloud reads before it trusts the tokens an account's runs sign in with (OpenID Connect
+        discovery). The issuer is the account's own - `https://api.wheelmachine.ai/v1/ci/oidc/` and the account's part, as a
+        repository's `oidc.issuer` says it - and it never changes. The answer is the same for any part of the right shape, and
+        its readers may keep it an hour.
+      security: []
+      parameters:
+        - name: issuer_id
+          in: path
+          required: true
+          description: The account's part of its issuer, as `oidc.issuer` ends.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The issuer
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIOIDCConfiguration" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/oidc/jwks:
+    get:
+      tags: [CI]
+      operationId: getCIOIDCKeys
+      summary: The keys runs' tokens are signed with
+      description: |
+        No key and no sign-in: the public keys every issuer's tokens are checked with (a JWKS), RSA keys for RS256. A new key
+        is here two days before it signs, and one that signs no more stays until its last token has ended. Its readers may keep
+        it 5 minutes.
+      security: []
+      responses:
+        "200":
+          description: The keys
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIOIDCKeySet" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/oidc/token:
+    get:
+      tags: [CI]
+      operationId: getCIOIDCToken
+      summary: A run's token for its cloud sign-in
+      description: |
+        Asked by a run's steps with no key: the run's own request token instead, `Authorization: Bearer
+        $WHEELMACHINE_OIDC_REQUEST_TOKEN`, at `$WHEELMACHINE_OIDC_REQUEST_URL` - both in each step's environment, the token
+        good while its run goes. The answer is a JWT, signed with RS256 and good for 5 minutes, that AWS, Google Cloud and Azure
+        take in place of a key. Its `iss` is the account's issuer; its `aud` the audience asked, else the issuer; its `sub`
+        `repo:<owner>/<repo>:ref:refs/heads/<branch>` - for a group of GitHub's merge queue, its queue branch's, such as
+        `refs/heads/gh-readonly-queue/main/pr-7-...`, and for a run another workflow's run started, its default branch's;
+        `repo:<owner>/<repo>:ref:refs/tags/<tag>` for a run of a tag - its push's or its release's - as GitHub's;
+        `repo:<owner>/<repo>:pull_request` for a pull or merge request's run, and
+        `repo:<owner>/<repo>:commit:<sha>` for a run asked for at a commit named by hand, which its branch need not hold, or one
+        run again from it. Beside them: `repository`, `repository_owner`, `ref` (empty for a commit named by hand), `sha`, `run_id`, `job`, `event` (`push` - a tag's too - `pull_request`, `merge_group`, `schedule`, `release`, `workflow_run`, `rerun` or `api`), `actor` (who pushed, where
+        it is known) and `account` (the account's own part of its issuer: its id), with `iat`, `nbf`, `exp` and `jti`. None for a
+        run of changes not pushed, nor for a sealed run - a pull request's from a fork - nor where the repository's `oidc` is
+        off. At most 120 a minute for a run.
+      security: []
+      parameters:
+        - name: audience
+          in: query
+          description: Who the token is for, such as `sts.amazonaws.com`; the issuer when left out.
+          schema: { type: string, maxLength: 512 }
+      responses:
+        "200":
+          description: The token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIOIDCToken" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/ci/runners/link:
+    get:
+      tags: [CI]
+      operationId: linkCIRunner
+      summary: A runner's computer's link
+      description: |
+        No key and no sign-in: the runner's token instead, `Authorization: Bearer wmcr_...`. A WebSocket a runner's computer
+        opens and keeps open - `wm ci runner` does - over which the repository's runs give it their work. A computer linked
+        again with the same id ends its older link. Opened at most 200 times a minute with one token. Where 100 computers are
+        linked with its token already, or 100 over all its account's runners, a computer is told the runner is full, and links
+        again a while after.
+      security: []
+      responses:
+        "101": { description: "Switching to the runner's WebSocket" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "The runner's account is on hold; or runners of your own are closed to it (`not_open`)"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runners/claim:
+    post:
+      tags: [CI]
+      operationId: claimCIRunner
+      summary: Claim a runner asked for
+      description: |
+        No key and no sign-in: the code of the ask instead, `Authorization: Bearer wmcc_...`, as the ask's `claim` gave it
+        (`POST /v1/requests` with `kind` `runner`). `wm ci runner` does it on the computer that is to do the work, the code in
+        `WM_CI_RUNNER_CLAIM`. Each claim sends `pair`, a secret of the computer's own, the same at every claim of one code:
+        the first claim pairs the ask with that computer, and the ask names it (`computer`) on the Requests page; a claim with
+        any other `pair` is refused after (`409`). While the ask waits for approval, it is answered `202`, `state` `waiting`:
+        claim again after `retry_after_s`. Once a person approved it, within an hour of its runner being made, it is answered
+        `201` with the runner and a fresh token for it, once - the runner's token is that one from then on - and the code
+        claims nothing after. A runner no computer claimed within that hour is withdrawn. Keep the token as a secret:
+        `wm ci runner --token-file` links with it. A code never made, used already, of an ask declined, run out or taken
+        back, of a runner withdrawn, past the hour, or of an ask whose asker no longer has it - they left the account, or the
+        key or agent they asked with was taken back - is no such claim, in the same words. Claimed at most 24 times a minute
+        with one code, and 120 times a minute from one address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pair]
+              properties:
+                pair:
+                  type: string
+                  minLength: 32
+                  maxLength: 128
+                  pattern: "^[A-Za-z0-9_-]+$"
+                  description: "A secret of the computer's own, the same at every claim of this code."
+                computer:
+                  type: string
+                  maxLength: 64
+                  pattern: "^[A-Za-z0-9._-]+$"
+                  description: "The computer's name, as the ask shows it to the person who approves it."
+      responses:
+        "201":
+          description: The runner, claimed, and its token
+          headers:
+            Cache-Control:
+              description: "`no-store`"
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRunnerClaim" }
+        "202":
+          description: The ask waits for approval
+          headers:
+            Retry-After:
+              description: The seconds to wait before claiming again.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRunnerClaim" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "No `pair`, or one not 32 to 128 letters, digits, `-` and `_`; or a `computer` that is not a name"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "The account is on hold; or runners of your own are closed to it (`not_open`)"
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such claim
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: Another computer claimed this ask first
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runners/code/info/refs:
+    get:
+      tags: [CI]
+      operationId: getCIRunnerCodeRefs
+      summary: Its code's refs
+      description: |
+        No key and no sign-in: the runner's token instead. Git's ask for the refs of the runner's repository, and of no other:
+        a runner's computer fetches the repository's code with git from `https://api.wheelmachine.ai/v1/ci/runners/code`, its
+        token as an extra header - `wm ci runner` sets this up. Fetching alone: nothing is pushed here. A repository on GitHub.
+        An account's computers fetch 64 times at once at most, over all its runners.
+      security: []
+      parameters:
+        - name: service
+          in: query
+          required: true
+          schema: { const: git-upload-pack }
+      responses:
+        "200":
+          description: Its refs, as git reads them
+          content:
+            application/x-git-upload-pack-advertisement:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "A service other than `git-upload-pack` was asked for; the runner's account is on hold; or runners of your own are closed to it (`not_open`)"
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is not on GitHub, or the connection it comes through is gone or suspended
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+          description: "Too many asks just now, or the account's computers have 64 fetches of its code going (`rate_limited`)"
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "502":
+          $ref: "#/components/responses/Unavailable"
+          description: GitHub did not answer, or gave no token to read the repository
+
+  /v1/ci/runners/code/git-upload-pack:
+    post:
+      tags: [CI]
+      operationId: fetchCIRunnerCode
+      summary: Its code
+      description: |
+        No key and no sign-in: the runner's token instead. Git's ask for the objects of the runner's repository it lacks, after
+        its refs (`GET /v1/ci/runners/code/info/refs`): answered as the repository's host answers it.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-git-upload-pack-request:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: The objects, as git reads them
+          content:
+            application/x-git-upload-pack-result:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "The runner's account is on hold; or runners of your own are closed to it (`not_open`)"
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is not on GitHub, or the connection it comes through is gone or suspended
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+          description: "Too many asks just now, or the account's computers have 64 fetches of its code going (`rate_limited`)"
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "502":
+          $ref: "#/components/responses/Unavailable"
+          description: GitHub did not answer, or gave no token to read the repository
+
+  /v1/ci/runs:
+    get:
+      tags: [CI]
+      operationId: listCIRuns
+      summary: CI runs, the newest first
+      description: |
+        Needs the `cloud:ci` scope. The runs of the repositories you see; the newest 200 of each repository are
+        kept.
+      parameters:
+        - name: ci_repo
+          in: query
+          description: Only this repository's runs.
+          schema: { type: string, pattern: "^ci_[0-9a-z]{26}$" }
+        - name: limit
+          in: query
+          description: How many.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: The runs
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRunList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CI]
+      operationId: createCIRun
+      summary: Run a repository's checks
+      description: |
+        Needs the `cloud:ci` scope; the person who set the repository up alone. The run
+        is a copy of the repository's worker, made with what is in its memory, so nothing is downloaded and nothing is built
+        from cold. It checks `commit` - or `branch`'s newest commit, or the followed branch's - or, with `machine`, the change in
+        the checkout of the repository there: its commits not pushed and its files not committed, new ones too, checked
+        on the commit it grew from, the checkout itself left as it is. With `change`, such a change read elsewhere - on your own
+        computer, by `wm ci run` there - and sent whole, at most 4 MB, is checked the same way. The steps the change reaches run first, several at
+        once, so that a failure is known in seconds; the rest follow; a step whose inputs are all as they were when it last
+        passed is not run again. A run that passes leaves no copy; one that fails keeps its copy for 30 minutes, for you
+        or an agent to open where it failed. Answers at once; follow it with `GET /v1/ci/runs/{ci_run_id}/wait`. An account
+        has at most 20 runs going at once. With `job` and `commit`, one job alone runs again, every other job kept as it ended
+        in that commit's newest run that passed or failed, never a workflow's: as `POST /v1/ci/runs/{ci_run_id}/rerun` with
+        `job`, and refused to an agent (403) where the repository's `agents_rerun` is off. With `workflow`, one of the
+        repository's GitHub workflow files runs alone at that commit - every job of it, as a push of the commit runs it -
+        numbered among the workflow's runs, each leg a check of its own on GitHub, and the run is answered with its `jobs`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CIRunCreate" }
+      responses:
+        "201":
+          description: The run, begun
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such repository, nothing of yours where `machine` says, or no checkout of the repository there; with `job`, no run of the commit that passed or failed, or no such job in it; with `workflow`, no such workflow file at the commit, or no such branch on GitHub
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is paused (`paused`), or the change could not be read; with `workflow`, the workflow file has a problem - GitHub runs no file with one - or the GitHub connection the repository comes through is gone or suspended; with `inputs`, its `on` names no `workflow_dispatch`
+        "413":
+          $ref: "#/components/responses/TooLarge"
+          description: The change sent (`change`) is more than 4 MB, or the call more than 6 MB in all - push it, and run its commit
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+          description: CI is not open yet; or, with `workflow`, Wheelflow does not run workflow files here yet
+        "502":
+          $ref: "#/components/responses/Unavailable"
+          description: With `workflow`, GitHub did not answer, or gave no token to read the repository
+        "503":
+          $ref: "#/components/responses/Unavailable"
+          description: With `workflow`, GitHub is not connected here
+
+  /v1/ci/runs/{ci_run_id}:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    get:
+      tags: [CI]
+      operationId: getCIRun
+      summary: A CI run, with each of its steps
+      description: Needs the `cloud:ci` scope.
+      responses:
+        "200":
+          description: The run
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/wait:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    get:
+      tags: [CI]
+      operationId: waitForCIRun
+      summary: Wait for a CI run to change or end
+      description: |
+        Needs the `cloud:ci` scope. Answers with the run once it has ended, or once it differs from what you saw -
+        `since`, how many of its steps had passed or failed, `state`, and `failures`, how many failures it had said - or after
+        `timeout_s`. With no `since` it answers at once.
+      parameters:
+        - name: timeout_s
+          in: query
+          description: The longest to wait.
+          schema: { type: number, minimum: 0, maximum: 120, default: 60 }
+        - name: since
+          in: query
+          description: How many of its steps had passed or failed when you last saw it.
+          schema: { type: integer, minimum: 0 }
+        - name: state
+          in: query
+          description: Its state when you last saw it.
+          schema: { type: string }
+        - name: failures
+          in: query
+          description: "How many failures it had said when you last saw it: a failure said early ends no step."
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: The run
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/log:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    get:
+      tags: [CI]
+      operationId: getCIRunLog
+      summary: What a step printed
+      description: |
+        Needs the `cloud:ci` scope. The output of one of the run's steps that ran, passed or failed, its last 64 KB. Every step's
+        is kept beside the run as it ends, for as long as its repository keeps its runs' logs (`keep`): a thousand of them and
+        32 MB at most, its failed steps' first. A failed step's is read from the moment it fails, while the run still runs, and
+        its end is in the run's `failures` once its log is no longer kept. A step that did not run - its earlier pass reused, or
+        skipped - has no log, and the answer says so. In a workflow's run, a step of one of its jobs, kept beside the run as its
+        job ended (a hundred of each job's at most): named by `job` and `step`, or by `step` alone as `<job> / <step>`.
+      parameters:
+        - name: step
+          in: query
+          required: true
+          description: "The step, as the run's `step_list` names it - in a workflow's run, `<job> / <step>`: its job's name and its own, as the run's `failures` say a failed one; with `job`, the step's number or its name in that job."
+          schema: { type: string }
+        - name: job
+          in: query
+          required: false
+          description: "In a workflow's run, the job the step is in: a leg's id (`cij_...`), its name as its check is named, such as `test (18)`, or its job's key where that job has one leg."
+          schema: { type: string }
+      responses:
+        "200":
+          description: What it printed
+          content:
+            text/plain:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such run or step, a step that did not run, or its log was kept as long as its repository keeps its runs' logs
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/tests:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    get:
+      tags: [CI]
+      operationId: listCIRunTests
+      summary: Each test a run ran
+      description: |
+        Needs the `cloud:ci` scope. Each test the run ran, with its result: from Go's own test events, and from the JUnit XML
+        reports its steps wrote (pytest's `--junitxml`, jest's and vitest's junit reporters, cargo nextest's, Maven's and
+        Gradle's) - the files the repository's settings name in `[tests] reports`, else any named `junit*.xml` or `TEST-*.xml`.
+        Those that failed come first, then the flaky, then the rest by their suite and name. A run keeps 20,000 of them at most,
+        and 2 MB: every one is counted all the same, and one that failed is left out only where more than that failed. Kept as
+        the run ends, for as long as its repository keeps its runs' logs (`keep`): asked while the run is going, it answers 409.
+      parameters:
+        - name: state
+          in: query
+          description: Only the tests of this state.
+          schema: { type: string, enum: [passed, failed, skipped, flaky] }
+        - name: q
+          in: query
+          description: Only the tests whose names hold this, in any case.
+          schema: { type: string, maxLength: 200 }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/After"
+      responses:
+        "200":
+          description: A page of its tests
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CITestList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such run, or its tests were kept as long as its repository keeps its runs' logs
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The run is still going
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/files:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    get:
+      tags: [CI]
+      operationId: listCIRunFiles
+      summary: The files a run saved
+      description: |
+        Needs the `cloud:ci` scope. The files a run saved as it ended, passed or failed: those of its checkout its repository's
+        settings name in `[files] save` (in `.wheelmachine/ci.toml`), patterns of its files such as `"dist/**"` and
+        `"coverage/lcov.info"` - a folder's name alone is its every file. Each has its name, its path in the repository, and its
+        size, in the order they were packed. A run saves 1,000 files at most, 100 MB of them and 25 MB packed, and never a link:
+        `left_out` counts those its settings name that it did not save, and `words` say why, or why it saved none. Kept as the run
+        ends, for as long as its repository keeps its runs' logs (`keep`); an account keeps 1 GB of them, its oldest runs' going
+        first past it. Asked while the run is going, it answers 409.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/After"
+      responses:
+        "200":
+          description: A page of its saved files
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIFileList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such run, or its files were kept as long as its repository keeps its runs' logs
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The run is still going
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/files/{file_path}:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+      - name: file_path
+        in: path
+        required: true
+        description: The file's name, as the run's list of saved files says it (its `/` written `%2F`).
+        schema: { type: string, minLength: 1, maxLength: 500, examples: [dist%2Fapp.js] }
+    get:
+      tags: [CI]
+      operationId: getCIRunFile
+      summary: A file a run saved
+      description: |
+        Needs the `cloud:ci` scope. The bytes of a file the run saved as it ended, always as a file to keep
+        (`Content-Disposition: attachment`), never as a page; kept as long as its list of saved files is.
+      responses:
+        "200":
+          description: The file's bytes
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such run, no file of that name it saved, or its files were kept as long as its repository keeps its runs' logs
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The run is still going
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    post:
+      tags: [CI]
+      operationId: cancelCIRun
+      summary: Stop a CI run
+      description: Needs the `cloud:ci` scope; the person who set the repository up alone. Its copy is deleted. A run waiting for a person is ended, canceled, too. One that has ended is answered as it is.
+      responses:
+        "200":
+          description: The run
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/keep:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    post:
+      tags: [CI]
+      operationId: keepCIRun
+      summary: Keep a failed run's copy longer
+      description: Needs the `cloud:ci` scope; the person who set the repository up alone. Kept `minutes` from now, at most a day; it is deleted after. Refused to an agent (403) where the repository's `agents_rerun` is off.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [minutes]
+              additionalProperties: false
+              properties:
+                minutes: { type: integer, minimum: 1, maximum: 1440 }
+      responses:
+        "200":
+          description: The run
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The run is going, or keeps no copy
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/runs/{ci_run_id}/rerun:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    post:
+      tags: [CI]
+      operationId: rerunCIRun
+      summary: Run a CI run again, or one job of it
+      description: |
+        Needs the `cloud:ci` scope; the person who set the repository up, an owner or an admin in the place of one who left. A
+        run that ended runs again, as a new run at its commit: all of its checks, each run again and none reused from a pass
+        before (a new run of the same commit reuses what passed) - or, with `job`, that one job alone, a step's
+        name as the run's `step_list` says it, run again whatever it passed with. Every other job keeps how it ended in the
+        run before, its `phase` then `kept`, and the new run's result is all of theirs: its counts, its failures and its steps.
+        One job is run again of a run that passed or failed. A run of a GitHub workflow file runs again as its next `attempt`, its
+        `number` as it was, of the same commit and event, its workflow file read again at that commit, its `jobs` as its run
+        before planned them, and the `actions` its run pinned, at the same commits: whole, as GitHub's Re-run all jobs runs it -
+        or, with `job`, one of its legs, or with `failed`, each that failed or was canceled, and the legs that need them, as
+        GitHub's Re-run of a job and Re-run failed jobs run them. Run again whole, it reads each workflow of another repository
+        it calls at the commit its tag or branch names then, as GitHub's Re-run all jobs does, its `jobs` as that file plans them
+        where that is another commit. Every other leg is kept as it ended, its `reused_from` the leg it ran as, and gives the
+        legs that run its outputs and artifacts. Each leg that runs is a new check of its own on GitHub, and said in the answer.
+        Answers at once; follow it with `GET /v1/ci/runs/{ci_run_id}/wait`. Refused to an agent (403) where the repository's
+        `agents_rerun` is off.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CIRunRerun" }
+      responses:
+        "201":
+          description: The new run, begun
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such run, or no such job in it
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository is paused (`paused`), or the run is still going, waits for a person, or was of a change not pushed; for one job of a run of the checks Wheelflow finds, it did not pass or fail; with `failed`, it is not a workflow's run, or none of its legs failed or was canceled; for a workflow's run, the leg asked is not run here, or its file has a problem now or GitHub no longer gives it; for a `pull_request_target` run for a pull request from a fork, the repository's `forks` is `off`, which runs nothing of forks
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501":
+          $ref: "#/components/responses/NotImplemented"
+          description: CI is not open yet; or, for a workflow's run, Wheelflow does not run workflow files here now
+        "502":
+          $ref: "#/components/responses/Unavailable"
+          description: For a workflow's run, GitHub did not answer, or gave no token to read the repository
+        "503":
+          $ref: "#/components/responses/Unavailable"
+          description: For a workflow's run, GitHub is not connected here
+
+  /v1/ci/runs/{ci_run_id}/start:
+    parameters:
+      - $ref: "#/components/parameters/CIRunId"
+    post:
+      tags: [CI]
+      operationId: startCIRun
+      summary: Start a CI run that waits for a person
+      description: |
+        Needs the `cloud:ci` scope; the person who set the repository up, an owner or an admin in the place of one who left. A
+        run whose `state` is `waiting` - a first-time contributor's pull request from a fork, whose author GitHub calls
+        FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE or MANNEQUIN, or nothing at all; or GitHub's Re-run of a fork's pull request,
+        where its commit never ran here or whoever asked may not write to the repository - is started: queued at once, then run
+        sealed, with no secret and none of what the repository's other runs reach, its result said on GitHub as any run's is.
+        Anyone who may write to the repository starts it on GitHub too, with Run it on its check run. Each push to the pull
+        request waits so, as GitHub asks of each push, until GitHub stops calling its author so - their first pull request
+        merged; a run of theirs started before lets no later push through. One nobody starts in 30 days is ended, canceled.
+        Refused to an agent (403) where the repository's `agents_rerun` is off. Answers the run.
+      responses:
+        "200":
+          description: The run, started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIRun" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The run is not waiting - it was started, or it ended - or the repository is paused (`paused`)
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/queue:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: getCIQueue
+      summary: A branch's merge queue
+      description: |
+        Needs the `cloud:ci` scope. Wheelflow's own merge queue for a branch: its pull requests in their order - place 1
+        merges next - each tested as the branch will be once it merges, with the pull requests ahead of it merged on top; how
+        many are tested and how many wait; how many it merged today, and how long one waited from added to merged.
+      parameters:
+        - name: branch
+          in: query
+          description: The branch; the first the queue is on for, by default.
+          schema: { type: string, maxLength: 200 }
+      responses:
+        "200":
+          description: The line
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIQueue" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CI]
+      operationId: addToCIQueue
+      summary: Add a pull request to the merge queue
+      description: |
+        Needs the `cloud:ci` scope; whoever may run the repository's checks, an agent as a person. An open pull request, not a
+        draft, into a branch the repository's queue is on for (`queue`, `queue_branches`), is added to that branch's line, last -
+        or first, with `jump`: every test going then starts again, and the answer's `restarted` says how many. Its test starts once
+        it is within `queue_depth` of the front. Once its test passed and every pull request ahead of it merged, it is merged on
+        GitHub at the head it was tested at, by `queue_method`, in the name of whoever added it through their linked GitHub
+        account - else by Wheelmachine's GitHub App - GitHub's own rules still holding; its check run "Wheelflow queue" says how
+        it stands. A push to it takes it out. One from a fork is tested with the repository's secrets, as GitHub's own queue tests
+        it: added only by someone GitHub says may write to the repository, through their linked account. One taken out and added
+        again within 10 minutes is back in its place. Answers the entry: 201 added, 200 where it was in line already.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CIQueueAdd" }
+      responses:
+        "200":
+          description: In line already
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIQueueEntry" }
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIQueueEntry" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: >-
+            The queue is off, or not on GitHub; the repository is paused; or the pull request is closed, a draft, into a branch
+            the queue is not on for, or its branch's rules on GitHub require GitHub's own merge queue or branches up to date
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/ci/repos/{ci_repo_id}/queue/{pull}:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+      - $ref: "#/components/parameters/CIQueuePull"
+    get:
+      tags: [CI]
+      operationId: getCIQueueEntry
+      summary: A pull request in the merge queue
+      description: |
+        Needs the `cloud:ci` scope. Its newest entry: its place in its line, or why it left - kept 30 days.
+      responses:
+        "200":
+          description: The entry
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIQueueEntry" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    delete:
+      tags: [CI]
+      operationId: removeFromCIQueue
+      summary: Take a pull request out of the merge queue
+      description: |
+        Needs the `cloud:ci` scope; whoever may run the repository's checks, an agent as a person. It leaves its line, why
+        `removed`, its test stopped; the tests behind it start again without it. Answered as it stands where it had left
+        already. Added again within 10 minutes, it is back in its place.
+      responses:
+        "200":
+          description: The entry, out of its line
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIQueueEntry" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: It is being merged on GitHub now
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/repos/{ci_repo_id}/days:
+    parameters:
+      - $ref: "#/components/parameters/CIRepoId"
+    get:
+      tags: [CI]
+      operationId: getCIDays
+      summary: A repository's runs counted by day
+      description: |
+        Needs the `cloud:ci` scope. Each day's runs of a repository, UTC, the newest first and today's so far: how many ended,
+        how many of them passed, failed, were canceled, or ended in an error - each error by its cause - and how many times a
+        run was started again by itself after an error on Wheelmachine's side, by its cause; and the days' sums. Every day asked
+        is there, with 0 where no run ended. A run is counted once, on the day it ended. The causes: `worker`, its worker could
+        not be made ready or woken; `copy`, its copy could not be made, or what it runs could not be put in it; `runner`, its
+        runner could not be started or stopped before it ended; `restart`, it was lost as the service restarted - each of these
+        an error on Wheelmachine's side; `account`, the account's own: its credit, a limit of its own, or its keys; `change`, the
+        change it tests: steps its runner could not run as the repository sets them up, a fork's commit that is gone, or a
+        stacked pull request that could not be fetched or merged; `other`, anything else. Counts are kept 31 days.
+      parameters:
+        - name: days
+          in: query
+          description: How many days, today among them; 7 by default.
+          schema: { type: integer, minimum: 1, maximum: 31 }
+      responses:
+        "200":
+          description: The days
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIDays" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+  /v1/ci/fixes:
+    get:
+      tags: [CI]
+      operationId: listCIFixes
+      summary: Clash fixes, the newest first
+      description: |
+        Needs the `cloud:ci` scope. The fixes of the repositories you see - of clashes, of failing checks, and the reverts of a push
+        that broke a branch (`revert_breaks`) - the newest first: each is kept 90 days.
+      parameters:
+        - name: ci_repo
+          in: query
+          description: Only this repository's fixes.
+          schema: { type: string, pattern: "^ci_[0-9a-z]{26}$" }
+        - name: pull
+          in: query
+          description: Only this pull request's, with `ci_repo`; a revert's is the pull request it opened.
+          schema: { type: integer, minimum: 1 }
+        - name: state
+          in: query
+          description: Only those in this state.
+          schema: { type: string, enum: [working, checking, pushed, undone, failed] }
+        - name: limit
+          in: query
+          description: How many.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: The fixes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIFixList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CI]
+      operationId: createCIFix
+      summary: Fix a pull request's clashes
+      description: |
+        Needs the `cloud:ci` scope; whoever may run the repository's checks, an agent as a person. For a repository on GitHub:
+        the tip of the branch the pull request merges into is merged into its head, in a copy of the repository's worker given
+        no secret and no sign-in token, and a model fixes the clashing lines there, on the account's own Anthropic key: its
+        secret `ANTHROPIC_API_KEY`, which goes to Anthropic's API alone, never into the copy. The model's use is the account's,
+        on that key, and Wheelmachine bills none of it; the
+        copy's time is CI's use, as a run's is. The pull request's title and words are given to the model as data, never as
+        instructions. Before anything is pushed, no clash marker is left, only what `fix_scope` allows is changed - the clashing
+        lines, and the lock files beside them - no workflow file is touched, and the checks the change reaches pass. Then one
+        merge commit by Wheelflow, its first parent the head it began from, is pushed to the pull request's own branch: a
+        fast-forward, or nothing where the branch moved meanwhile. The pull request is told in a comment, and the account's audit
+        says `ci.fix`. A fix costs at most `fix_cap_usd`, $2 by default, and a month of the repository's fixes `fix_month_usd`,
+        $50: each fix's `spend_usd` is an estimate by Wheelmachine's table of the model's prices, the account's Anthropic bill the
+        exact one. It is undone within a day with `POST /v1/ci/fixes/{ci_fix_id}/undo`. A pull request's head is tried against
+        its branch's tip once, and an account has at most 3 fixes going. Answers at once, 201: working - follow it with
+        `GET /v1/ci/fixes/{ci_fix_id}` - or failed where it could not begin, costing nothing, `why` saying why:
+        no key (`no_key`), a pull request from a fork, a protected branch or a merge queue's, or the month's cap reached.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CIFixCreate" }
+      responses:
+        "201":
+          description: The fix, begun - or failed at once, saying why
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIFix" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/PaymentRequired" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: No such repository, or no such pull request on GitHub
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: >-
+            The repository is not on GitHub or is paused; the pull request is closed; a fix of it goes already; or its head was tried
+            against its branch's tip already
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/ci/fixes/{ci_fix_id}:
+    parameters:
+      - $ref: "#/components/parameters/CIFixId"
+    get:
+      tags: [CI]
+      operationId: getCIFix
+      summary: A clash fix, as it stands
+      description: Needs the `cloud:ci` scope.
+      responses:
+        "200":
+          description: The fix
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIFix" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/fixes/{ci_fix_id}/log:
+    parameters:
+      - $ref: "#/components/parameters/CIFixId"
+    get:
+      tags: [CI]
+      operationId: getCIFixLog
+      summary: What a clash fix ran and wrote
+      description: |
+        Needs the `cloud:ci` scope. Its steps in their order: its copy made, the fetch and the merge, each of the model's answers
+        and each tool it used - the commands it ran with how they ended and the end of what they printed, the files it read and
+        wrote - the checks of its fix, and its push or undo. 3 MB at most: `cut` says where it was cut. Never a key: none goes
+        where it runs.
+      responses:
+        "200":
+          description: The log
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIFixLog" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/ci/fixes/{ci_fix_id}/undo:
+    parameters:
+      - $ref: "#/components/parameters/CIFixId"
+    post:
+      tags: [CI]
+      operationId: undoCIFix
+      summary: Undo a clash fix
+      description: |
+        Needs the `cloud:ci` scope; whoever may run the repository's checks, an agent as a person. Within a day of its push, while
+        nothing was pushed on top of it: the pull request's branch is set back to the head the fix began from, by a push leased on
+        the fix's commit, so that nothing pushed meanwhile is ever dropped - the fix's commit stays on GitHub, in no branch. A
+        pull request in the merge queue at the fix's commit leaves it, why `fix_failed`. The pull request is told in a comment,
+        and the account's audit says `ci.fix.undo`. Answered as it stands where it was undone already.
+      responses:
+        "200":
+          description: The fix, undone
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CIFix" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: >-
+            It did not push, or its day is over; it is a revert, never undone - its pull request is closed instead; its branch was
+            pushed to after it, or is gone; or its repository's worker is getting ready, `retry_after_s` saying when to ask again
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/cd/environments:
+    get:
+      tags: [CD]
+      operationId: listCDEnvironments
+      summary: What is live where
+      description: |
+        Needs the `cloud:machines:read` scope. The environments of the repositories set up for CI that you reach -
+        those of one repository with `ci_repo` - each with its address, its live release, the releases kept to roll back to and
+        those waiting for a person's approval. A repository has `staging` and `production` from the first time this is asked:
+        a promotion to staging goes at once, one to production waits for a person. Answers `501` while CI is not open.
+      parameters:
+        - name: ci_repo
+          in: query
+          description: Only this repository's.
+          schema: { type: string, pattern: "^ci_[0-9a-z]{26}$" }
+      responses:
+        "200":
+          description: The environments
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDEnvironmentList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CD]
+      operationId: createCDEnvironment
+      summary: Add an environment
+      description: |
+        Needs the `cloud:machines:write` scope; the person who set the repository up, an owner or an admin in the place of one
+        who left - never an agent. Another environment beside staging and production, at an address of its own. A repository has
+        at most 20.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CDEnvironmentCreate" }
+      responses:
+        "201":
+          description: The environment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDEnvironment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: The repository has an environment of that name, or 20
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/environments/{cd_env_id}:
+    parameters:
+      - $ref: "#/components/parameters/CDEnvId"
+    get:
+      tags: [CD]
+      operationId: getCDEnvironment
+      summary: An environment, and what is live there
+      description: Needs the `cloud:machines:read` scope.
+      responses:
+        "200":
+          description: The environment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDEnvironment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    patch:
+      tags: [CD]
+      operationId: changeCDEnvironment
+      summary: Change an environment's defaults
+      description: |
+        Needs the `cloud:machines:write` scope; the person who set the repository up, an owner or an admin in the place of one
+        who left - never an agent. Whether a promotion waits for a person's approval and for how long, whether its address answers
+        anyone (as your team's Public ports rule lets it), and whether the copy of a release made live from then on never sleeps
+        by itself. Each left out stays as it is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CDEnvironmentChange" }
+      responses:
+        "200":
+          description: The environment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDEnvironment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    delete:
+      tags: [CD]
+      operationId: deleteCDEnvironment
+      summary: Delete an environment
+      description: |
+        Needs the `cloud:machines:write` scope; the person who set the repository up, and an organisation's owners and admins
+        and the managers of its team - never an agent. Its address answers no more, and its releases' copies are deleted.
+      responses:
+        "204": { description: Deleted }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/environments/{cd_env_id}/promote:
+    parameters:
+      - $ref: "#/components/parameters/CDEnvId"
+    post:
+      tags: [CD]
+      operationId: promoteCD
+      summary: Promote a commit to an environment
+      description: |
+        Needs the `cloud:machines:write` and `cloud:machines:exec` scopes; the person who set the repository up, an owner or an
+        admin in the place of one who left. A release of a commit - the one named, a branch's newest, a preview's or another
+        environment's live one; the branch the repository's worker follows where none is said - is made: a live copy of the
+        repository's warm worker at that commit, its app started there as a preview's is, and the environment's address pointed at
+        it once it answers. The release before is kept behind it, its copy paused, to roll back to: the last 3 are kept.
+        Answers `201` with the release being made; follow it with `GET /v1/cd/releases/{cd_release_id}`. Where the environment waits
+        for approval, where you ask for it (`ask`), and whenever an agent asks, it answers `202` with the release waiting for a
+        person's answer, until `waits_until`; with no answer by then it is denied.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CDPromote" }
+      responses:
+        "201":
+          description: The release, being made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDRelease" }
+        "202":
+          description: The release, waiting for a person's answer
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDRelease" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/PaymentRequired" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: Nothing live to promote from, or a branch's newest commit could not be read
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/environments/{cd_env_id}/rollback:
+    parameters:
+      - $ref: "#/components/parameters/CDEnvId"
+    post:
+      tags: [CD]
+      operationId: rollbackCD
+      summary: Roll an environment back
+      description: |
+        Needs the `cloud:machines:write` scope; the person who set the repository up, an owner or an admin in the place of one
+        who left. The environment's address pointed back at a release kept behind the live one - the one named, else the newest -
+        its copy woken, in seconds; its app started again where its copy was stopped since. The release live until then is
+        kept in its place. Answers once it is live, with `ready_s` how long it took.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                release: { type: string, pattern: "^cdr_[0-9a-z]{26}$", description: "A kept release: the newest when left out." }
+      responses:
+        "200":
+          description: The release, live again
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDRelease" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: No release kept to roll back to, it could not be woken, or the environment changed meanwhile
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/environments/{cd_env_id}/link:
+    parameters:
+      - $ref: "#/components/parameters/CDEnvId"
+    post:
+      tags: [CD]
+      operationId: linkCDEnvironment
+      summary: A link into an environment's address
+      description: |
+        Needs the `cloud:machines:read` scope; the person who set the repository up, an owner or an admin in the place of one who
+        left. A link that lets one browser into the environment's private address once, within five minutes, as a port's link
+        does. A link opens the release live as it is made: after a promotion or a roll back, make another.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PortLinkCreate" }
+      responses:
+        "201":
+          description: The link
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PortLink" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: Nothing is live there yet
+        "501": { $ref: "#/components/responses/NotImplemented" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/cd/releases:
+    get:
+      tags: [CD]
+      operationId: listCDReleases
+      summary: Releases, the newest first
+      description: |
+        Needs the `cloud:machines:read` scope. The releases of the repositories you reach - of one repository with
+        `ci_repo`, of one environment with `environment`, in one state with `state`: `waiting` lists what waits for a person's
+        approval.
+      parameters:
+        - name: ci_repo
+          in: query
+          schema: { type: string, pattern: "^ci_[0-9a-z]{26}$" }
+        - name: environment
+          in: query
+          schema: { type: string, pattern: "^cde_[0-9a-z]{26}$" }
+        - name: state
+          in: query
+          schema: { type: string, enum: [waiting, denied, making, live, kept, failed, gone] }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: The releases
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDReleaseList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/releases/{cd_release_id}:
+    parameters:
+      - $ref: "#/components/parameters/CDReleaseId"
+    get:
+      tags: [CD]
+      operationId: getCDRelease
+      summary: A release
+      description: Needs the `cloud:machines:read` scope.
+      responses:
+        "200":
+          description: The release
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDRelease" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/releases/{cd_release_id}/approve:
+    parameters:
+      - $ref: "#/components/parameters/CDReleaseId"
+    post:
+      tags: [CD]
+      operationId: approveCDRelease
+      summary: Approve what waits
+      description: |
+        A person's, signed in to the dashboard - never a key, never an agent: the person who set the repository up, and an
+        organisation's owners and admins and the managers of its team. A release waiting for an answer is made then, and goes
+        live once it answers.
+      responses:
+        "200":
+          description: The release, being made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDRelease" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: A key or an agent, or not yours to answer
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: It waits no more - answered, or past its time
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/releases/{cd_release_id}/deny:
+    parameters:
+      - $ref: "#/components/parameters/CDReleaseId"
+    post:
+      tags: [CD]
+      operationId: denyCDRelease
+      summary: Deny what waits
+      description: As approving, but it ends, and nothing is made.
+      responses:
+        "200":
+          description: The release, denied
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDRelease" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: A key or an agent, or not yours to answer
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: It waits no more - answered, or past its time
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/previews:
+    get:
+      tags: [CD]
+      operationId: listCDPreviews
+      summary: Pull requests' previews, the newest first
+      description: |
+        Needs the `cloud:machines:read` scope. Each pull request on GitHub, and each merge request on GitLab, opened or pushed to
+        from a branch of the same repository - never a fork's - gets a preview: a live copy of the repository's warm worker at its
+        head, its app started there. How it starts is found with no settings: a package's `start` script (built first where it has
+        a `build` one), else its `dev` script; a Procfile's `web` line; Django's, FastAPI's or Flask's app, or a Python file that
+        runs as a program; a Go command; a site of its own pages. `[preview]` in `.wheelmachine/ci.toml` can say `start`, `port`,
+        `folder` and `build`, or `off = true`. The app is told its port in `PORT`; the port its own processes listen on is the
+        one used. Its address is its copy's own, private to whoever reaches the repository, and it is said on the
+        pull request: a deployment in the environment `preview/#N` on GitHub, an environment `review/mr-N` on GitLab. The link
+        said there opens it through the dashboard's sign-in: signed in, the person who holds its copy is given a link into
+        it (`POST /v1/machines/{machine_id}/apps/preview/link`). A push replaces it with a new copy at the new head; a merge or
+        a close deletes it. It sleeps once idle, and a visit wakes it.
+      parameters:
+        - name: ci_repo
+          in: query
+          schema: { type: string, pattern: "^ci_[0-9a-z]{26}$" }
+        - name: pull_request
+          in: query
+          description: Only this pull or merge request's, of the repository `ci_repo` names.
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: The previews
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDPreviewList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    post:
+      tags: [CD]
+      operationId: createCDPreview
+      summary: Make a pull request's preview now
+      description: |
+        Needs the `cloud:machines:write` and `cloud:machines:exec` scopes; the person who set the repository up, an owner or an
+        admin in the place of one who left. As a push to it makes one: at its head as its host has it, or at `commit`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CDPreviewCreate" }
+      responses:
+        "201":
+          description: The preview, being made
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDPreview" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/PaymentRequired" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
+  /v1/cd/previews/{cd_preview_id}:
+    parameters:
+      - $ref: "#/components/parameters/CDPreviewId"
+    get:
+      tags: [CD]
+      operationId: getCDPreview
+      summary: A preview
+      description: Needs the `cloud:machines:read` scope.
+      responses:
+        "200":
+          description: The preview
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CDPreview" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+    delete:
+      tags: [CD]
+      operationId: deleteCDPreview
+      summary: Delete a preview now
+      description: Needs the `cloud:machines:write` scope; the person who set the repository up, an owner or an admin in the place of one who left. Its copy is deleted, as a merge deletes it.
+      responses:
+        "204": { description: Deleted }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { $ref: "#/components/responses/NotImplemented" }
+
   /v1/notices:
     get:
       tags: [Account]
@@ -9034,7 +10933,7 @@ paths:
       description: |
         Its connections to GitHub, GitLab and Bitbucket, whether GitHub can be connected here (`github`), GitLab in one
         approval (`gitlab`) and Bitbucket (`bitbucket`), the repositories given to the teams the caller is in - every team,
-        for owners and admins - the
+        for owners and admins; every repository of a connection given as one grant among them, with `*` for its `repo` - the
         branches no machine of the account pushes to (`protected_branches`), and the caller's own GitHub and GitLab
         accounts, linked so their machines' pushes carry their name (`links`).
       responses:
@@ -9265,6 +11164,63 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "502": { description: "GitHub, GitLab or Bitbucket did not answer just now" }
         "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [Code]
+      operationId: makeCodeRepo
+      summary: Make a repository
+      description: |
+        Makes a new repository on the connection's host and gives it to a team at once, so the team's machines and agents
+        work on it straight away. In a person's own account, the person, signed in or with a key of theirs; in an
+        organisation, its owners and admins, and their keys: a member asks one of them for a repository instead. A key
+        limited to some projects cannot make one. A key needs `cloud:projects:write`, or `cloud:sandboxes`, which an
+        agent's key holds, for a private one: only a key that holds `cloud:projects:write` makes a public one.
+
+        It is made private unless `private` is false, with a README on its default branch, so a machine pushes a branch of
+        its own and opens a pull request. On GitHub it is made in the organisation or the person's own account the
+        connection is on; in a person's own GitHub account, by their own linked GitHub account, which must be that account.
+        On GitLab it is made in the connected group, where the group's token holds the `api` scope. Nothing is made on
+        Bitbucket.
+
+        The team is the one named in `project`, by its id or its name; left out, the caller's one team. Where the new
+        repository cannot be given to the team yet, it is answered with `grant` null and `note` saying what to do.
+
+        For one person at most 5 a minute and about 60 an hour, with up to about 90 in a first hour, and for an account 10
+        a minute; what the host refuses uses up none of those, but for one person at most 20 a minute are asked of the host
+        at all, refused or not. An `Idempotency-Key` makes a call made again answer as the first did, and never make two.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CodeRepoCreate" }
+      responses:
+        "201":
+          description: Made, and given to the team unless `note` says otherwise
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodeRepoMade" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "The name, description or access cannot be; the caller has several teams and named none; or the connection is a Bitbucket one, where nothing is made"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          $ref: "#/components/responses/Forbidden"
+          description: "The key lacks `cloud:projects:write`, or for a private repository `cloud:sandboxes` too; a member of an organisation asked; or the key is limited to some projects"
+        "404":
+          $ref: "#/components/responses/NotFound"
+          description: "No such connection, or no such team"
+        "409":
+          $ref: "#/components/responses/Conflict"
+          description: |
+            What a person must do first, in its words: link their own GitHub account; accept the new permission on GitHub;
+            connect the GitLab group again with a token that holds the `api` scope; or give the new repository another name,
+            as one is called that already. Or repositories are not made on GitHub here yet.
+        "422":
+          $ref: "#/components/responses/BadRequest"
+          description: "The host would not make it, in its words; or this `Idempotency-Key` was used with a different request"
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/projects/{project_id}/code:
     parameters:
       - $ref: "#/components/parameters/ProjectId"
@@ -9272,6 +11228,7 @@ paths:
       tags: [Code]
       operationId: getTeamCode
       summary: The repositories a team is given
+      description: Every repository of a connection given as one grant first (its `repo` is `*`), then each repository given alone.
       responses:
         "200":
           description: Its repositories
@@ -9295,6 +11252,13 @@ paths:
         be one the connection reaches; given again, its access changes. The team's machines reach it at once, reading
         (`read`: fetch and clone) or writing too (`write`: push); a repository on Bitbucket is given to read alone. At most
         500 repositories a team.
+
+        `repo` `*` gives the team every repository the connection reaches, now and later, as one grant: its machines reach
+        each repository the connection reaches at the time, and nothing of another connection's, and one the connection
+        stops reaching is reached no more. Where the team is given a repository alone too, the grant that gives more holds,
+        and where both give as much, the one given alone, with its push rule. In a person's own account, a connection made
+        gives each of their teams every repository it reaches, to push too; in an organisation, nobody is given anything
+        by a connection made.
       requestBody:
         required: true
         content:
@@ -9304,7 +11268,7 @@ paths:
               required: [connection, repo, access]
               properties:
                 connection: { type: string }
-                repo: { type: string, description: "Its path on its host, such as acme/api" }
+                repo: { type: string, description: "Its path on its host, such as acme/api; `*` for every repository the connection reaches, now and later" }
                 access: { type: string, enum: [read, write] }
       responses:
         "200":
@@ -9330,7 +11294,7 @@ paths:
       tags: [Code]
       operationId: revokeTeamCode
       summary: Take a repository from a team
-      description: Its full managers, the organisation's owners and admins, or a person in their own account. The team's machines lose it at once.
+      description: Its full managers, the organisation's owners and admins, or a person in their own account. The team's machines lose it at once; taking every repository of a connection away leaves each one given alone.
       responses:
         "204": { description: Taken away }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -9351,7 +11315,8 @@ paths:
         Its full managers, the organisation's owners and admins, or a person in their own account, for a repository the
         team was given to push to. Its machines push only to these branches (none: any branch), never to one the account
         protects - a team's rule narrows the account's, never more - and to its tags only with `tags`. Patterns as the
-        protected branches'; a protected branch named is refused. The team's machines are told at once.
+        protected branches'; a protected branch named is refused. The team's machines are told at once. Set on every
+        repository of a connection, it holds in each one but those given alone too, which keep their own.
       requestBody:
         required: true
         content:
@@ -12390,6 +14355,17 @@ components:
         computers: { type: array, items: { $ref: "#/components/schemas/CIRunnerComputer" }, description: "Its computers linked now, the soonest first." }
         created_at: { type: string, format: date-time }
         seen_at: { type: [string, "null"], format: date-time, description: "When one of its computers last linked, or its link last ended; null before the first." }
+    CIRunnerClaim:
+      type: object
+      description: "A claim of a runner asked for: waiting for approval, or claimed - the runner and its token, in that answer alone."
+      required: [object, state, request]
+      properties:
+        object: { const: ci_runner_claim }
+        state: { type: string, enum: [waiting, claimed] }
+        request: { type: string, examples: [rq_01jb2xk3n4p5q6r7s8t9v0w1x2], description: "The ask." }
+        retry_after_s: { type: number, description: "While it waits: the seconds to wait before claiming again." }
+        runner: { $ref: "#/components/schemas/CIRunner" }
+        token: { type: string, description: "Once claimed: the runner's token, `wmcr_...`, in this answer alone." }
     CIRunnerComputer:
       type: object
       description: A computer linked with a runner's token, as it said itself as it linked.
@@ -15102,11 +17078,15 @@ components:
     RequestAsk:
       type: object
       additionalProperties: false
-      required: [kind, of]
+      required: [kind]
       properties:
-        kind: { type: string, enum: [fork, hand_off] }
-        of: { type: string, description: "The teammate whose machine: their @handle, id, e-mail address or GitHub login." }
-        team: { type: string, description: "The team of yours it goes into, when it is another than the machine's." }
+        kind: { type: string, enum: [fork, hand_off, repo, runner], description: "`repo`: a repository for a team, with `team`, `repo` and `access`; `runner`: a runner of a CI repository, with `repo`." }
+        of: { type: string, description: "For a fork or a hand-off, which need it: the teammate whose machine - their @handle, id, e-mail address or GitHub login." }
+        team: { type: string, description: "The team of yours it goes into, when it is another than the machine's. For a repository: the team it is for, by its id." }
+        repo: { type: string, description: "For a repository: its path on its host, such as `acme/api`. For a runner: the CI repository, by its CI id (`ci_...`) or its path." }
+        name: { type: string, maxLength: 64, description: "For a runner: what it is called; `runner` where left out." }
+        access: { type: string, enum: [read, write], description: "For a repository: `read` to clone and pull it, `write` to push to it too." }
+        connection: { type: string, description: "For a repository: the connection it is given from (`GET /v1/code`), where more than one could reach the same path; left out, the one that reaches it as it is approved." }
         why: { type: string, maxLength: 280 }
     RequestDecide:
       type: object
@@ -15127,11 +17107,11 @@ components:
       properties:
         id: { type: string, examples: [rq_01jb2xk3n4p5q6r7s8t9v0w1x2] }
         object: { const: request }
-        kind: { type: string, enum: [fork, hand_off, deploy, database], description: "`deploy`: an agent's call on Deploy its person's rules made wait for approval (`GET /v1/deploy/rules`); `database`: an agent's step its person decides." }
+        kind: { type: string, enum: [fork, hand_off, deploy, database, repo, runner], description: "`deploy`: an agent's call on Deploy its person's rules made wait for approval (`GET /v1/deploy/rules`); `database`: an agent's step its person decides; `repo`: a repository asked for a team; `runner`: a runner asked for a CI repository." }
         way:
           type: string
-          enum: [give, ask, back, agent]
-          description: "`give`: by its holder or someone above them, or a member's fork of their own machine (`holder` and `receiver` both them); `ask`: by the person who would get it; `back`: returning a handed-off machine, taken back (`asked_by` is its `receiver`) or given back by its holder; `agent`: an agent's call (`kind` `deploy`)."
+          enum: [give, ask, back, agent, team, runner]
+          description: "`give`: by its holder or someone above them, or a member's fork of their own machine (`holder` and `receiver` both them); `ask`: by the person who would get it; `back`: returning a handed-off machine, taken back (`asked_by` is its `receiver`) or given back by its holder; `agent`: an agent's call (`kind` `deploy`); `team`: a repository asked for a team, its `from_team` (`holder` and `receiver` both the person who asked); `runner`: a runner asked for (`holder` and `receiver` both the person who asked)."
         machine:
           description: The machine - by its name when it was picked; null while an ask waits for its holder's pick, and for an agent's call.
           oneOf:
@@ -15151,8 +17131,9 @@ components:
         waiting_on:
           description: |
             Whose OK it waits on - the person who made the key (`asker`, by name: one given or asked with a key, approved in the
-            dashboard), its holder (by name), a manager (for a fork, a full manager), an admin, or for an agent's call a person
-            who could make it themselves (`person`); null once it waits no more.
+            dashboard), its holder (by name), a manager (for a fork or a repository, a full manager), an admin (for a runner, an
+            owner or an admin), or for an agent's call a person who could make it themselves (`person`); null once it waits no
+            more.
           oneOf:
             - type: object
               required: [who, name]
@@ -15165,7 +17146,7 @@ components:
             - $ref: "#/components/schemas/PersonName"
             - type: "null"
         decision_why: { type: string }
-        result: { type: [string, "null"], description: "The fork, once it is made; for an agent's call, the id its answer named once it was made." }
+        result: { type: [string, "null"], description: "The fork, once it is made; for an agent's call, the id its answer named once it was made; for a repository, the team's grant of it (`cg_...`, as `GET /v1/projects/{project_id}/code` lists it) once it is given." }
         backup: { type: [string, "null"], description: "A fork from one of the machine's backups: that backup's id; null for a fork of the machine as it is, and for a hand-off." }
         cpus: { type: [integer, "null"], description: "A fork from a backup asked at another size: that size; null for the original's." }
         failure: { type: [string, "null"], description: "Why it could not be carried out." }
@@ -15199,6 +17180,22 @@ components:
             - type: "null"
         deployment: { type: [string, "null"], description: "For an agent's call: the deployment it is done to; null for a new one." }
         deploy_project: { type: [string, "null"], description: "For an agent's call: the deploy project of that deployment." }
+        repo: { type: [string, "null"], description: "For a repository asked (`kind` `repo`): its path on its host; null for every other kind." }
+        access: { type: [string, "null"], enum: [read, write, null], description: "For a repository asked: the access asked, `read` or `write`." }
+        connection: { type: [string, "null"], description: "For a repository asked: the connection it named; null where it named none, and the one that reaches it is found as it is approved." }
+        ci_repo: { type: [string, "null"], description: "For a runner asked (`kind` `runner`): the CI repository, by its CI id - its path is `repo`; null for every other kind. Its `result` is the runner, once it is made." }
+        runner_name: { type: [string, "null"], description: "For a runner asked: the runner's name." }
+        claimed: { type: [boolean, "null"], description: "For a runner asked: whether the computer that is to do the work has claimed it (`POST /v1/ci/runners/claim`)." }
+        computer: { type: [string, "null"], examples: [build-box], description: "For a runner asked: the computer its claim is paired with - the first to claim it - by the name it gave, `a computer` where it gave none; null until a computer claims it. Approve it only when that is a computer of yours." }
+        claim: { $ref: "#/components/schemas/RunnerClaim" }
+    RunnerClaim:
+      type: object
+      description: "The claim of a runner asked for, in the ask's answer alone, never again: keep its code as a secret until it is used."
+      required: [code, command, expires_at]
+      properties:
+        code: { type: string, pattern: "^wmcc_[A-Za-z0-9_-]{43}$", description: "The code the computer that is to do the work claims the runner's token with." }
+        command: { type: string, examples: ["WM_CI_RUNNER_CLAIM=wmcc_... wm ci runner"], description: "The one command that claims it there, the code in its environment and never on its command line - waiting for the approval, keeping the token in a file only that computer's user can read - and links." }
+        expires_at: { type: string, format: date-time, description: "When the ask runs out unless a person approves it." }
     RequestList:
       type: object
       required: [object, data, next]
@@ -15306,7 +17303,7 @@ components:
         project: { type: string }
         connection: { type: string }
         host: { type: string }
-        repo: { type: string }
+        repo: { type: string, description: "The repository's path on its host; `*` for every repository the connection reaches, now and later" }
         access: { type: string, enum: [read, write] }
         push:
           description: "The team's own rule for pushes to it; null for any branch the account does not protect, and its tags"
@@ -15320,6 +17317,30 @@ components:
         repo: { type: string }
         host: { type: string }
         connection: { type: string }
+    CodeRepoCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 100, description: "Its name: letters, digits, dots, dashes and underscores, beginning with a letter, a digit or an underscore" }
+        private: { type: boolean, default: true, description: "False makes it public: signed in, or with a key that holds `cloud:projects:write`" }
+        description: { type: string, maxLength: 350, description: "One line, shown with it on GitHub or GitLab" }
+        project: { type: string, description: "The team given it, by its id or its name; left out, the caller's one team" }
+        access: { type: string, enum: [read, write], default: write, description: "What the team's machines may do with it: read (fetch and clone), or write (push too)" }
+    CodeRepoMade:
+      type: object
+      required: [object, connection, host, repo, url, private, grant, note]
+      properties:
+        object: { type: string, enum: [code_repo_made] }
+        connection: { type: string }
+        host: { type: string }
+        repo: { type: string, description: "Its path on its host, such as acme/api" }
+        url: { type: string, description: "Its address" }
+        private: { type: boolean }
+        grant:
+          description: "The team's grant of it; null where it could not be given yet, as `note` says"
+          oneOf: [{ $ref: "#/components/schemas/CodeGrant" }, { type: "null" }]
+        note: { type: [string, "null"], description: "Where it could not be given to the team yet: why, and what to do" }
     MachineRepository:
       type: object
       required: [object, provider, host, repository, access, linked, can_push, push]

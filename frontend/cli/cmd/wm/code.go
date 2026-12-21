@@ -20,11 +20,20 @@ const codeHelp = `Usage: wm code [command]
   disconnect <connection>                     take a connection away, with every repository given of it
   repos <connection>                          the repositories a connection reaches
   grant <team> <connection> <repo> <read|write>   give a team a repository, to read or to push too
-  revoke <team> <grant>                       take a repository from a team
+  grant <team> <connection> every <read|write>    give a team every repository the connection reaches, now and later
+  revoke <team> <grant>                       take a repository from a team, or every repository it was given
+  make <connection> <name> [--team <team>] [--public] [--read] [--description <words>]
+                                              make a repository there and give it to a team at once, to push too
 
 A machine reaches its team's repositories with plain git (git clone https://github.com/acme/api.git) and never holds
 a token. A fetch works only for a repository its team may read, and a push only for one it may write.
 Owners and admins connect GitHub, GitLab and Bitbucket; a team's full managers, owners and admins give it repositories.
+A member asks them for another: wm requests ask repo <owner/name> --team <team> [--write].
+Owners and admins, or you in your own account, make a new one on GitHub or GitLab with wm code make: private
+unless --public, given to the team named (left out, your one team) to push too unless --read. An agent's key makes
+private ones alone.
+In your own account, a connection you make gives your teams every repository it reaches, to push too.
+Where a team is given a repository alone and every repository too, the one that gives more holds.
 Bitbucket's repositories are given to read: Wheelmachine pushes nothing to Bitbucket.
 
 wm machines repos <machine> says what one machine reaches; wm machines pull-request opens a pull request from it.
@@ -38,6 +47,9 @@ func (a *app) codeCmd(ctx context.Context, args []string) error {
 	}
 	if len(args) > 0 && codeModeWords[args[0]] {
 		return a.codeModeCmd(ctx, args)
+	}
+	if len(args) > 0 && args[0] == "make" {
+		return a.codeMake(ctx, args[1:])
 	}
 	fs := a.flags("code", "wm code [command]", "The code hosts connected, and the repositories your teams are given.")
 	words, err := parse(fs, args)
@@ -75,7 +87,7 @@ func (a *app) codeCmd(ctx context.Context, args []string) error {
 				if gr.Access == "write" {
 					access = "read and push"
 				}
-				g.row(gr.Project, gr.Host+"/"+gr.Repo, access, gr.ID)
+				g.row(gr.Project, grantWhat(gr, names), access, gr.ID)
 			}
 			g.flush()
 		}
@@ -141,16 +153,20 @@ func (a *app) codeCmd(ctx context.Context, args []string) error {
 		return nil
 	case "grant":
 		if len(words) != 5 || words[4] != "read" && words[4] != "write" {
-			return usagef("%s", "wm code grant <team> <connection> <repo> <read|write>")
+			return usagef("%s", "wm code grant <team> <connection> <repo|every> <read|write>")
 		}
-		gr, err := c.GrantCode(ctx, words[1], words[2], words[3], words[4])
+		repo := words[3]
+		if repo == "every" {
+			repo = api.EveryRepo
+		}
+		gr, err := c.GrantCode(ctx, words[1], words[2], repo, words[4])
 		if err != nil {
 			return err
 		}
 		if a.json {
 			return a.printJSON(gr)
 		}
-		fmt.Fprintf(a.stdout, "%s given %s/%s to %s: %s\n", gr.Project, gr.Host, gr.Repo, gr.Access, gr.ID)
+		fmt.Fprintf(a.stdout, "%s given %s to %s: %s\n", gr.Project, grantWhat(*gr, nil), gr.Access, gr.ID)
 		return nil
 	case "revoke":
 		if len(words) != 3 {
@@ -158,7 +174,65 @@ func (a *app) codeCmd(ctx context.Context, args []string) error {
 		}
 		return c.RevokeCode(ctx, words[1], words[2])
 	}
-	return usagef("%s", "wm code [connect|disconnect|repos|grant|revoke]: see wm code -h")
+	return usagef("%s", "wm code [connect|disconnect|repos|grant|revoke|make]: see wm code -h")
+}
+
+// wm code make: a repository made on a connection's host and given to a team at once.
+func (a *app) codeMake(ctx context.Context, args []string) error {
+	fs := a.flags("code make", "wm code make <connection> <name> [--team <team>] [--public] [--read] [--description <words>]",
+		"Make a repository on a connected GitHub account or GitLab group, and give it to a team at once, so its machines and agents "+
+			"work on it straight away. It is private unless --public, with a README on its default branch. In an organisation, its "+
+			"owners and admins make repositories; in your own account, you do. An agent's key makes private ones alone.")
+	team := fs.String("team", "", "the team given it, by its id or its name; left out, your one team")
+	public := fs.Bool("public", false, "make it public, not private")
+	read := fs.Bool("read", false, "give the team it to read alone, not to push too")
+	description := fs.String("description", "", "one line shown with it on GitHub or GitLab")
+	words, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if err := count(words, 2, 2, "which connection and the new repository's name"); err != nil {
+		return err
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	made, err := c.MakeRepository(ctx, words[0], api.RepoCreate{Name: words[1], Public: *public, Description: *description, Project: *team, Read: *read})
+	if err != nil {
+		return err
+	}
+	if a.json {
+		return a.printJSON(made)
+	}
+	if made.Grant == nil {
+		fmt.Fprintln(a.stdout, made.URL)
+		if made.Note != nil && !a.quiet {
+			fmt.Fprintln(a.stderr, *made.Note)
+		}
+		return nil
+	}
+	access := "read"
+	if made.Grant.Access == "write" {
+		access = "read and push"
+	}
+	fmt.Fprintln(a.stdout, made.URL)
+	if !a.quiet {
+		fmt.Fprintf(a.stderr, "made %s, given to %s to %s: %s\n", made.Repo, made.Grant.Project, access, made.Grant.ID)
+	}
+	return nil
+}
+
+// What a grant gives, as wm says it: a repository by its host and path, or every repository of a connection, by its name where
+// it is known.
+func grantWhat(gr api.CodeGrant, names map[string]string) string {
+	if gr.Repo != api.EveryRepo {
+		return gr.Host + "/" + gr.Repo
+	}
+	if name := names[gr.Connection]; name != "" {
+		return "every repository of " + name + " (" + gr.Host + ")"
+	}
+	return "every repository of " + gr.Connection + " (" + gr.Host + ")"
 }
 
 // wm machines repos: the repositories a machine reaches, and whether a push will go.

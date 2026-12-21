@@ -21,7 +21,11 @@ type CodeConnection struct {
 	AddedAt   string `json:"added_at"`
 }
 
-// CodeGrant is a repository a team is given: to read, or to write (push) too.
+// EveryRepo is the repository of a grant of every repository a connection reaches, now and later.
+const EveryRepo = "*"
+
+// CodeGrant is a repository a team is given, or every repository of a connection (Repo is EveryRepo): to read, or to write
+// (push) too.
 type CodeGrant struct {
 	Object     string `json:"object"`
 	ID         string `json:"id"`
@@ -90,23 +94,81 @@ func (c *Client) DisconnectCode(ctx context.Context, id string) error {
 
 // CodeRepos lists the repositories a connection reaches.
 func (c *Client) CodeRepos(ctx context.Context, connection string) ([]CodeRepo, error) {
+	id, err := segment("connection", connection)
+	if err != nil {
+		return nil, err
+	}
 	var out Page[CodeRepo]
-	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/code/connections/" + url.PathEscape(connection) + "/repos", timeout: callTimeout}, &out); err != nil {
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/code/connections/" + id + "/repos", timeout: callTimeout}, &out); err != nil {
 		return nil, err
 	}
 	return out.Data, nil
+}
+
+// RepoCreate is a repository to make on a connection's host and give to a team at once. Private unless Public; the team
+// given it to push too unless Read; Project names the team, by its id or its name - left out, the caller's one team.
+type RepoCreate struct {
+	Name           string
+	Public         bool
+	Description    string
+	Project        string
+	Read           bool
+	IdempotencyKey string
+}
+
+// RepoMade is a repository made: where it is, its address, and the team's grant of it - nil where it could not be given yet,
+// with Note saying why and what to do.
+type RepoMade struct {
+	Object     string     `json:"object"`
+	Connection string     `json:"connection"`
+	Host       string     `json:"host"`
+	Repo       string     `json:"repo"`
+	URL        string     `json:"url"`
+	Private    bool       `json:"private"`
+	Grant      *CodeGrant `json:"grant"`
+	Note       *string    `json:"note"`
+}
+
+// MakeRepository makes a repository on a connection's host - a GitHub organisation or person's own account, or a GitLab
+// group - and gives it to a team at once. Sent with an idempotency key, kept for its retries, so it is never made twice.
+func (c *Client) MakeRepository(ctx context.Context, connection string, r RepoCreate) (*RepoMade, error) {
+	id, err := segment("connection", connection)
+	if err != nil {
+		return nil, err
+	}
+	in := map[string]any{"name": r.Name, "private": !r.Public, "access": "write"}
+	if r.Read {
+		in["access"] = "read"
+	}
+	if r.Description != "" {
+		in["description"] = r.Description
+	}
+	if r.Project != "" {
+		in["project"] = r.Project
+	}
+	var out RepoMade
+	cl := call{method: http.MethodPost, path: "/v1/code/connections/" + id + "/repos", in: in, create: true, idemKey: r.IdempotencyKey, timeout: callTimeout}
+	if err := c.decode(ctx, cl, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // TeamCode lists the repositories a team is given.
 func (c *Client) TeamCode(ctx context.Context, project string) ([]CodeGrant, error) {
+	id, err := segment("project", project)
+	if err != nil {
+		return nil, err
+	}
 	var out Page[CodeGrant]
-	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/projects/" + url.PathEscape(project) + "/code", timeout: callTimeout}, &out); err != nil {
+	if err := c.decode(ctx, call{method: http.MethodGet, path: "/v1/projects/" + id + "/code", timeout: callTimeout}, &out); err != nil {
 		return nil, err
 	}
 	return out.Data, nil
 }
 
-// GrantCode gives a team a repository of a connection, to "read" or to "write".
+// GrantCode gives a team a repository of a connection, to "read" or to "write" - every repository it reaches, now and later,
+// for EveryRepo.
 func (c *Client) GrantCode(ctx context.Context, project, connection, repo, access string) (*CodeGrant, error) {
 	var out CodeGrant
 	in := map[string]any{"connection": connection, "repo": repo, "access": access}

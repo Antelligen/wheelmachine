@@ -119,6 +119,22 @@ the Slack and Discord channels and Telegram chats `wm deployments chats add` con
 bot's token is asked for, or read from standard input, never taken from the command line. `wm-mcp` has Deploy's tools
 too. See https://docs.wheelmachine.ai/deploy.html.
 
+## CI
+
+    wm ci setup acme/shop                   # its worker is made ready: the repository cloned, its dependencies installed, every step run once
+    wm ci run                               # in a checkout of it: the changes there not pushed yet
+    wm ci run acme/shop --branch main       # a branch's newest commit
+    wm ci watch <run>                       # each failure, with its file and line, as it happens
+    wm ci tests <run> --failed              # the tests that failed: where, and what they said
+    wm ci runners add acme/shop             # a runner of your own, for your computers to take a share of its runs: its token shown once
+    wm ci runner --token-file runner.token  # this computer takes a share of its runs' steps until it is stopped
+    wm ci runners ask acme/shop             # ask for one, which a person approves on the dashboard's Requests page
+    WM_CI_RUNNER_CLAIM=wmcc_... wm ci runner  # the command the ask answers: waits for the approval, takes the token itself, links
+
+A repository's checks run on copies of a worker kept warm for it, on Wheelflow's own CI machines: 2 CPUs and 8 GB each.
+`wm cd` shows a pull request's preview and what is live in each environment, and promotes, rolls back and approves
+(`wm cd -h`). `wm-mcp` has CI's and CD's tools too. See https://docs.wheelmachine.ai/ci.html.
+
 ## Credit
 
     wm credit                                            # what is left, and its latest entries
@@ -197,9 +213,11 @@ for the server alone, with only the scopes it needs, is the safest:
 Tools: `list_machines`, `create_machine`, `get_machine`, `run_command`, `read_file`, `write_file`, `pause_machine`,
 `start_machine`, `stop_machine`, `fork_machine`, `backup_machine`, `list_backups`, `delete_machine`,
 `list_regions`, `list_secrets`, `give_secrets`, `set_network`, `list_apps`, `list_new_machine_apps`, `set_new_machine_app`, `turn_app_on`, `turn_app_off`, `show_app`, `open_app`,
-`take_screenshot`, `use_screen`, `list_repositories`, `open_pull_request`, `whoami`, and for a sandbox of a machine - a live
-fork of it for an agent to work in - `create_sandbox`, `list_sandboxes`, `sandbox_changes`, `apply_sandbox`, `save_sandbox`,
-`list_sandbox_saves`, `rewind_sandbox` and `delete_sandbox`. Each answers compact JSON; `take_screenshot`, and `use_screen` when asked for a
+`take_screenshot`, `use_screen`, `list_repositories`, `open_pull_request`, `list_code`, `list_team_repositories`,
+`ask_for_repository`, `whoami`, and for a sandbox of a machine - a live fork of it for an agent to work in - `create_sandbox`,
+`list_sandboxes`, `sandbox_changes`, `apply_sandbox`, `save_sandbox`, `list_sandbox_saves`, `rewind_sandbox` and
+`delete_sandbox`; and CI's and CD's - `setup_ci`, `run_ci`, `watch_ci` and the rest of them, listed at
+https://docs.wheelmachine.ai/agents.html. Each answers compact JSON; `take_screenshot`, and `use_screen` when asked for a
 picture, answer a real picture beside it, which shows whatever is on the screen and goes on to your model's provider. A failed
 call comes back as a result with `isError` and the API's `code` and `detail`. The secrets tools name secrets only: no tool takes
 or answers a secret's value. Deploy's `deployment_chats` takes a webhook's address or a bot's token to connect a chat, and

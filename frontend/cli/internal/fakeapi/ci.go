@@ -329,6 +329,7 @@ func (s *Server) CIReruns() []CIRerun {
 
 func (s *Server) ciRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/ci/runners/link", s.runnerLink)
+	mux.HandleFunc("POST /v1/ci/runners/claim", s.claimRunner)
 	mux.HandleFunc("GET /v1/ci/repos", func(w http.ResponseWriter, r *http.Request) {
 		s.ci.mu.Lock()
 		defer s.ci.mu.Unlock()

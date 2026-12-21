@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -2070,6 +2071,50 @@ func TestMachinesTakenBackAndGivenBack(t *testing.T) {
 // the fork made, the machine theirs - else waiting, said in the dashboard's words; asks listed, taken back; a team's
 // rules read, without what its machines came to for one who is not shown it. Approving is the dashboard's, and the
 // help says so.
+// wm requests ask repo asks that a team be given a repository - read, or with --write to push to it too - for a team found by
+// its id or its name, and says what it waits for; the list says it as an ask for a repository, with the team it is for.
+func TestARepositoryIsAskedForATeam(t *testing.T) {
+	h := newHarness(t)
+	team := h.api.Project()
+	r := h.wm("", "requests", "ask", "repo", "acme/api", "--team", "Default", "--why", "to fix the docs").must(t, 0)
+	if !strings.Contains(r.stdout, "asks for a repository") || !strings.Contains(r.stdout, "acme/api (read)") || !strings.Contains(r.stdout, "team "+team) ||
+		!strings.Contains(r.stdout, "Waiting for You") || !strings.Contains(r.stdout, "approve it signed in to the dashboard, https://app.wheelmachine.ai/requests") {
+		t.Fatalf("a repository asked:\n%s", r.stdout)
+	}
+	sent, _ := h.api.Last("POST", "/v1/requests")
+	var body map[string]any
+	if err := json.Unmarshal(sent.Body, &body); err != nil || !reflect.DeepEqual(body, map[string]any{"kind": "repo", "team": team, "repo": "acme/api",
+		"access": "read", "why": "to fix the docs"}) {
+		t.Fatalf("sent %v %s", err, sent.Body)
+	}
+	if !h.api.Approve(h.api.Asks[len(h.api.Asks)-1].ID) {
+		t.Fatal("the OK of the person who made the key")
+	}
+	if r := h.wm("", "requests").must(t, 0); !strings.Contains(r.stdout, "Waiting for a full manager") {
+		t.Fatalf("approved by the person who made the key, it waits for a full manager:\n%s", r.stdout)
+	}
+	r = h.wm("", "requests", "ask", "repo", "acme/site", "--team", team, "--write", "--connection", "code_1", "--json").must(t, 0)
+	var q api.Request
+	if err := json.Unmarshal([]byte(r.stdout), &q); err != nil || q.Kind != api.RequestRepo || q.Repo == nil || *q.Repo != "acme/site" ||
+		q.Access == nil || *q.Access != "write" || q.Connection == nil || *q.Connection != "code_1" || q.FromTeam == nil || *q.FromTeam != team {
+		t.Fatalf("a repository asked to write, from a connection: %v %s", err, r.stdout)
+	}
+	for _, c := range []struct {
+		args []string
+		says string
+	}{
+		{[]string{"requests", "ask", "repo", "acme/api"}, "--team"},
+		{[]string{"requests", "ask", "repo", "--team", "Default"}, "the repository's path"},
+	} {
+		if r := h.wm("", c.args...).must(t, 2); !strings.Contains(r.stderr, c.says) {
+			t.Fatalf("%v: %q", c.args, r.stderr)
+		}
+	}
+	if r := h.wm("", "requests", "ask", "repo", "acme/api", "--team", "nope").must(t, 1); !strings.Contains(r.stderr, "nope") {
+		t.Fatalf("a team not there: %q", r.stderr)
+	}
+}
+
 func TestForksForOthersHandOffsAndRequests(t *testing.T) {
 	h := newHarness(t)
 	h.wm("", "machines", "create", "--name", "web", "-q").must(t, 0)
@@ -2396,7 +2441,7 @@ func TestMachinesReposAndPullRequest(t *testing.T) {
 }
 
 // wm code lists the code hosts connected and the repositories teams are given; wm code grant gives one, to read or to
-// push too; wm code repos lists what a connection reaches.
+// push too, or every repository a connection reaches; wm code repos lists what a connection reaches.
 func TestCode(t *testing.T) {
 	h := newHarness(t)
 	h.api.Code = api.Code{GitHub: true, Connections: []api.CodeConnection{{ID: "code_1", Provider: "github", Host: "github.com", Name: "acme"}}}
@@ -2417,12 +2462,68 @@ func TestCode(t *testing.T) {
 			t.Fatalf("code: no %q in\n%s", want, r.stdout)
 		}
 	}
+	// every repository the connection reaches, now and later, as one grant
+	if r := h.wm("", "code", "grant", "prj_d", "code_1", "every", "read").must(t, 0); !strings.Contains(r.stdout, "every repository of code_1 (github.com) to read") {
+		t.Fatalf("grant every:\n%s", r.stdout)
+	}
+	req, _ = h.api.Last(http.MethodPut, "/v1/projects/prj_d/code")
+	if string(bytes.TrimSpace(req.Body)) != `{"access":"read","connection":"code_1","repo":"*"}` {
+		t.Fatalf("body %s", req.Body)
+	}
+	if r := h.wm("", "code").must(t, 0); !strings.Contains(r.stdout, "every repository of acme (github.com)") {
+		t.Fatalf("code:\n%s", r.stdout)
+	}
 	for _, args := range [][]string{{"code", "grant", "prj_d", "code_1", "acme/api", "admin"}, {"code", "connect", "bitbucket", "now"}, {"code", "revoke", "prj_d"}} {
 		h.wm("", args...).must(t, 2)
 	}
 	// Bitbucket is connected in the dashboard, signed in, in one approval: until it opens, said so plainly
 	if r := h.wm("", "code", "connect", "bitbucket").must(t, 1); !strings.Contains(r.stderr, "Bitbucket") || !strings.Contains(r.stderr, "opens later") {
 		t.Fatalf("connect bitbucket while it opens later:\n%s", r.stderr)
+	}
+}
+
+// wm code make makes a repository on a connection and gives it to a team at once: private and to push too unless it says
+// otherwise, sent with an idempotency key; what the API refuses is said as it says it, and wrong words are refused before
+// anything is sent.
+func TestCodeMake(t *testing.T) {
+	h := newHarness(t)
+	h.api.Code = api.Code{GitHub: true, Connections: []api.CodeConnection{{ID: "code_1", Provider: "github", Host: "github.com", Name: "acme"}}}
+	r := h.wm("", "code", "make", "code_1", "billing", "--team", "research", "--description", "Invoices and receipts.").must(t, 0)
+	if r.stdout != "https://github.com/acme/billing\n" || !strings.Contains(r.stderr, "made acme/billing, given to research to read and push") {
+		t.Fatalf("make:\n%s\n%s", r.stdout, r.stderr)
+	}
+	req, _ := h.api.Last(http.MethodPost, "/v1/code/connections/code_1/repos")
+	if string(bytes.TrimSpace(req.Body)) != `{"access":"write","description":"Invoices and receipts.","name":"billing","private":true,"project":"research"}` ||
+		req.Header.Get("Idempotency-Key") == "" {
+		t.Fatalf("body %s, key %q", req.Body, req.Header.Get("Idempotency-Key"))
+	}
+	// public, to read alone, to the caller's one team: --json says all of it
+	r = h.wm("", "code", "make", "code_1", "site", "--public", "--read", "--json").must(t, 0)
+	var made api.RepoMade
+	if err := json.Unmarshal([]byte(r.stdout), &made); err != nil || made.Repo != "acme/site" || made.Private || made.Grant == nil || made.Grant.Access != "read" ||
+		made.URL != "https://github.com/acme/site" {
+		t.Fatalf("make --json: %s", r.stdout)
+	}
+	req, _ = h.api.Last(http.MethodPost, "/v1/code/connections/code_1/repos")
+	if string(bytes.TrimSpace(req.Body)) != `{"access":"read","name":"site","private":false}` {
+		t.Fatalf("body %s", req.Body)
+	}
+	if r := h.wm("", "code", "repos", "code_1").must(t, 0); r.stdout != "acme/billing\nacme/site\n" {
+		t.Fatalf("repos after:\n%s", r.stdout)
+	}
+	// a name taken, and a connection not there, as the API says them
+	if r := h.wm("", "code", "make", "code_1", "billing").must(t, 1); !strings.Contains(r.stderr, "acme has a repository called billing already") {
+		t.Fatalf("a name taken:\n%s", r.stderr)
+	}
+	if r := h.wm("", "code", "make", "code_9", "billing").must(t, 1); !strings.Contains(r.stderr, "no such connection") {
+		t.Fatalf("no such connection:\n%s", r.stderr)
+	}
+	sent := len(h.api.Requests())
+	for _, args := range [][]string{{"code", "make", "code_1"}, {"code", "make", "code_1", "a", "b"}, {"code", "make", "code_1", "a", "--private"}} {
+		h.wm("", args...).must(t, 2)
+	}
+	if len(h.api.Requests()) != sent {
+		t.Fatal("wrong words were sent")
 	}
 }
 
