@@ -13,7 +13,7 @@ import { setup } from "./fake-api.mjs";
 
 const ADA = { id: "acc_0000000000000000000000ada1", name: "Ada Lovelace", email: null, github_login: "ada" };
 const ACME = { id: "acc_00000000000000000000000077", name: "Acme", person: ADA, role: "member", teams: ["prj_00000000000000000000000001"],
-  limits: { max_machines: 5, max_vcpus: null, gpus: false, month_cap_usd: 200 } };
+  limits: { max_machines: 5, max_vcpus: null, month_cap_usd: 200 } };
 
 /** n events of the audit, the newest first, a minute apart. */
 function events(n) {

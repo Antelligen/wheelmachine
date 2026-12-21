@@ -214,6 +214,17 @@ test("a machine is made and read back", async (t) => {
   assert.equal(again.ready_ms, undefined);
 });
 
+test("a machine made with root says so, and one made without does not", async (t) => {
+  const { api, client } = await setup(t);
+  const m = await client.machines.create({ name: "admin", root: true });
+  assert.deepEqual(api.requests("POST", "^/v1/machines$").at(-1).json(), { name: "admin", root: true });
+  assert.equal(m.root, true);
+  assert.equal((await client.machines.get(m.id)).root, true);
+  const plain = await client.machines.create({ name: "plain" });
+  assert.deepEqual(api.requests("POST", "^/v1/machines$").at(-1).json(), { name: "plain" }, "root is not sent when it is not given");
+  assert.equal(plain.root, false);
+});
+
 test("a machine pauses when idle unless it is made not to", async (t) => {
   const { api, client } = await setup(t);
   let m = await client.machines.create();
@@ -371,16 +382,16 @@ test("a page is asked for only when needed", async (t) => {
 test("filters go in the query", async (t) => {
   const { api, client } = await setup(t);
   const other = api.addProject("other").id;
-  api.addMachine({ project: other, labels: { team: "ml", tier: "gpu" } });
+  api.addMachine({ project: other, labels: { team: "ml", tier: "big" } });
   api.addMachine({ project: other, labels: { team: "web" } });
-  api.addMachine({ labels: { team: "ml", tier: "gpu" } });
+  api.addMachine({ labels: { team: "ml", tier: "big" } });
   const got = [];
-  for await (const m of client.machines.list({ project: other, state: "running", labels: { team: "ml", tier: "gpu" } })) got.push(m);
+  for await (const m of client.machines.list({ project: other, state: "running", labels: { team: "ml", tier: "big" } })) got.push(m);
   assert.equal(got.length, 1);
   const q = api.requests("GET", "^/v1/machines$").at(-1).query;
   assert.equal(q.get("project"), other);
   assert.equal(q.get("state"), "running");
-  assert.deepEqual(q.getAll("label"), ["team=ml", "tier=gpu"]);
+  assert.deepEqual(q.getAll("label"), ["team=ml", "tier=big"]);
 });
 
 test("projects page too, and live their life", async (t) => {
@@ -428,13 +439,24 @@ test("a command is the words or a shell line, one of the two", async (t) => {
   assert.deepEqual(api.execs, []);
 });
 
-test("regions, GPUs and usage", async (t) => {
+test("regions, sizes and usage", async (t) => {
   const { api, client } = await setup(t);
   const regions = await client.regions();
   assert.deepEqual(regions[0], { id: "mumbai", city: "Mumbai", country: "IN" });
-  const gpus = await client.gpus();
-  assert.equal(gpus.for_sale, false);
-  assert.deepEqual([gpus.data[0].id, gpus.data[0].model, gpus.data[0].price_per_hour_usd], ["h100x1", "H100 80GB", 2.53]);
+  // the sizes and their prices: a machine's, and a deployment's by the hour
+  const sizes = await client.sizes();
+  const machine = sizes.data.find((s) => s.available);
+  assert.deepEqual([sizes.currency, machine.size, machine.price_per_hour, machine.price_per_month], ["USD", "ultra-2x-4gb", 0.05, 36.5]);
+  // CI's own sizes, apart from a machine's: 2 CPUs and 8 GB open, the two made ready opening later
+  assert.deepEqual(sizes.ci.map((s) => [s.size, s.cpus, s.memory_gb, s.price_per_hour_usd, s.available]),
+    [["ultra-2x-8gb", 2, 8, 0.1, true], ["ultra-4x-16gb", 4, 16, 0.2, false], ["ultra-8x-32gb", 8, 32, 0.4, false]]);
+  const [small, std] = [sizes.deploy[0], sizes.deploy.find((p) => p.available)];
+  assert.deepEqual([std.kind, std.size, std.hour, std.month, std.available], ["standard", "standard-2x-512mb", 0.0058, 4.2, true]);
+  assert.deepEqual([small.kind, small.available, small.opens_later], ["standard", false, "Opens later"]);
+  assert.deepEqual(sizes.deploy_images, { open: false, opens_later: "Opens later" });
+  api.deployImagesOpen = true;
+  const opened = await client.sizes();
+  assert.deepEqual(opened.deploy_images, { open: true, opens_later: null });
   await client.machines.create();
   const usage = await client.usage({ month: new Date(Date.UTC(2026, 9, 15)), project: api.firstProject });
   const q = api.seen.at(-1).query;
@@ -505,4 +527,28 @@ test("code: the code hosts, what one reaches, and a team given a repository", as
   const g = await client.grantCode("prj_00000000000000000000000001", "code_1", "acme/api", "write");
   assert.deepEqual([g.repo, g.access], ["acme/api", "write"]);
   assert.deepEqual(api.seen.at(-1).json(), { connection: "code_1", repo: "acme/api", access: "write" });
+  // every repository the connection reaches, now and later, as one grant: to read unless write is said
+  const every = await client.grantEveryRepository("prj_00000000000000000000000001", "code_1");
+  assert.deepEqual([every.repo, every.access], ["*", "read"]);
+  assert.deepEqual(api.seen.at(-1).json(), { connection: "code_1", repo: "*", access: "read" });
+  await client.grantEveryRepository("prj_00000000000000000000000001", "code_1", "write");
+  assert.deepEqual(api.seen.at(-1).json(), { connection: "code_1", repo: "*", access: "write" });
+});
+
+test("code: a repository made and given to a team at once, once however often it is tried", async (t) => {
+  const { api, client } = await setup(t);
+  const made = await client.makeRepository("code_1", { name: "billing", project: "research", description: "Invoices and receipts." });
+  assert.deepEqual([made.repo, made.url, made.private, made.grant?.project, made.grant?.access, made.note],
+    ["acme/billing", "https://github.com/acme/billing", true, "research", "write", null]);
+  const sent = api.requests("POST", "^/v1/code/connections/code_1/repos$").at(-1);
+  assert.deepEqual(sent.json(), { name: "billing", project: "research", description: "Invoices and receipts." });
+  assert.match(sent.headers["idempotency-key"], /^[0-9a-f-]{36}$/, "a retry never makes two");
+  // public, to read, with a key of its own: the same answer asked again, and nothing more made
+  const site = await client.makeRepository("code_1", { name: "site", private: false, access: "read" }, { idempotencyKey: "site-1" });
+  const again = await client.makeRepository("code_1", { name: "site", private: false, access: "read" }, { idempotencyKey: "site-1" });
+  assert.deepEqual([site.private, site.grant?.access], [false, "read"]);
+  assert.equal(again.lastResponse.replayed, true);
+  assert.deepEqual(api.requests("POST", "^/v1/code/connections/code_1/repos$").at(-1).json(), { name: "site", private: false, access: "read" });
+  await assert.rejects(client.makeRepository("code_1", { name: "api" }), ConflictError);
+  await assert.rejects(client.makeRepository("code_9", { name: "web" }), NotFoundError);
 });

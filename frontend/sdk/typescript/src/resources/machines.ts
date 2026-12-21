@@ -189,8 +189,8 @@ export class Machines {
   /**
    * Forks it: a new machine of its own, made from it as it is now and at its size - `running`, or `starting` as
    * `create` says. With `backup` - a `Backup`, its id, or `"latest"` for its newest - the fork is made from that
-   * backup's files instead, starting afresh, at the size `cpus` asks (2, 4 or 8, with 2 GB of memory each; not for a
-   * GPU machine) or the machine's own. `"latest"` of a machine with no backup yet is refused (ConflictError).
+   * backup's files instead, starting afresh, at the size `size` (an ID of `client.sizes()`) or `cpus` asks (1, 2, 4 or 8,
+   * Ultra with 2 GB of memory each) or the machine's own. `"latest"` of a machine with no backup yet is refused (ConflictError).
    *
    * In an organisation, a member's fork is not made at once: it waits for the OK of a full manager of the machine's team,
    * an owner or an admin, and the answer is the request (a `MachineRequest`: its `object` is `request`, its `holder` and
@@ -343,9 +343,9 @@ export class Machines {
   }
 
   /**
-   * The GitHub and GitLab repositories a machine reaches now, each to read or to push too, and whether a push will go:
-   * its holder's own account linked there, or on a company's own GitLab none needed. Those in its team who reach it may
-   * ask, and its organisation's owners and admins.
+   * The GitHub, GitLab and Bitbucket repositories a machine reaches now, each to read or to push too, and whether a push
+   * will go: its holder's own account linked there, or on a company's own GitLab none needed. Those in its team who reach
+   * it may ask, and its organisation's owners and admins.
    */
   async repositories(machineId: string, options: RequestOptions = {}): Promise<WithResponse<MachineRepositories>> {
     return this.#object<MachineRepositories>({ method: "GET", path: `/v1/machines/${id(machineId, "machineId")}/repositories`, options });
@@ -407,8 +407,9 @@ export class Machines {
 
   /**
    * Runs a command and gives what it wrote: `exec(id, ["python3", "-c", "print(2+2)"])` runs the words with no
-   * shell, `exec(id, { shell: "ls -la | wc -l" })` a line for `sh -lc`. It runs in the work folder as the machine's
-   * user unless `cwd` or `user: "root"` says otherwise; a paused machine is woken for it. It runs at most 10
+   * shell, `exec(id, { shell: "ls -la | wc -l" })` a line for `sh -lc`. It runs in the work folder unless `cwd` says
+   * otherwise, as `user` asks - and, left out, as the machine runs its commands: as root on a machine made with `root`,
+   * else as its user. A paused machine is woken for it. It runs at most 10
    * minutes (in Node, an answer is waited for 300 seconds); a call that loses its connection is not sent again,
    * since the command may have run, and nor is one answered 503 unless the answer says it never reached its machine.
    */

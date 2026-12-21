@@ -28,15 +28,19 @@ test("the apps are listed as the machine says them", async (t) => {
       name: "desktop",
       title: "Desktop",
       kind: "web",
+      logo: "https://app.wheelmachine.ai/assets/apps/desktop.png",
       port: 6901,
       path: "/vnc.html?autoconnect=1&resize=remote&reconnect=1",
       on: false,
       running: false,
       command: null,
+      added: true,
       url: `https://6901-${machine.id.slice(2)}.run.wheelmachine.ai`,
     },
   );
   assert.deepEqual([by.ollama.kind, by.ollama.port, by.ollama.url], ["service", null, null]);
+  // an AI app is in the machine once it is wanted, and says its size meanwhile
+  assert.deepEqual([by.ollama.added, by.ollama.bytes, by.codex.added, by.codex.bytes], [false, 412000000, true, undefined]);
   assert.deepEqual([by.codex.kind, by.codex.command, by.codex.on, by.codex.running], ["agent", "codex", true, false]);
   assert.deepEqual([by.gemini.kind, by.gemini.command, by.gemini.on], ["terminal", "gemini", null]);
 });
@@ -68,7 +72,7 @@ test("a web app turned on answers a link into its private address; turned off, i
   // a service opens nothing, and its turning on carries no body when nothing is asked
   const ollama = await client.apps.turnOn(machine.id, "ollama");
   assert.equal(api.requests("POST", "/apps/ollama/on$").at(-1).body.length, 0);
-  assert.deepEqual([ollama.on, ollama.link], [true, undefined]);
+  assert.deepEqual([ollama.on, ollama.link, ollama.added], [true, undefined, true]);
   assert.deepEqual(await client.ports.list(machine.id), []);
 });
 
@@ -203,4 +207,78 @@ test("a machine can be made with its desktop", async (t) => {
   const { api, client } = await setup(t);
   await client.machines.create({ desktop: true });
   assert.deepEqual(api.seen.at(-1).json(), { desktop: true });
+});
+
+test("the apps for new machines are listed, and the AI apps turned on and off for them", async (t) => {
+  const { api, client } = await setup(t);
+  const apps = await client.apps.listForNewMachines();
+  assert.equal(api.seen.at(-1).path, "/v1/apps");
+  const by = Object.fromEntries(apps.map((a) => [a.name, a]));
+  assert.deepEqual([by.cloud.on, by.cloud.default, by.codex.on, by.codex.default], [true, true, false, false]);
+  assert.match(by.codex.logo, /\/assets\/apps\/codex\.png$/);
+  const on = await client.apps.turnOnForNewMachines("codex");
+  assert.deepEqual([on.name, on.on], ["codex", true]);
+  assert.equal(api.seen.at(-1).path, "/v1/apps/codex/on");
+  assert.equal((await client.apps.listForNewMachines()).find((a) => a.name === "codex").on, true);
+  const off = await client.apps.turnOffForNewMachines("codex");
+  assert.equal(off.on, false);
+  await assert.rejects(client.apps.turnOnForNewMachines("editor"), ConflictError);
+  await assert.rejects(client.apps.turnOnForNewMachines("nosuch"), NotFoundError);
+  await assert.rejects(client.apps.turnOnForNewMachines("Bad Name"), TypeError);
+});
+
+test("an AI app turned on is added to the machine first, and turned off it is taken out", async (t) => {
+  const { client, machine, sleeps } = await rig(t);
+  const on = await client.apps.turnOn(machine.id, "ollama");
+  assert.deepEqual([on.added, on.on, on.bytes], [true, true, 412000000]);
+  const off = await client.apps.turnOff(machine.id, "ollama");
+  assert.deepEqual([off.added, off.on], [false, false]);
+  assert.deepEqual(sleeps, []);
+});
+
+test("a key or a connected agent is let add and remove a machine's AI apps, listed, and its leave taken away", async (t) => {
+  const { api, client, machine } = await rig(t);
+  assert.deepEqual(await client.apps.listPermissions(machine.id), []);
+  const key = await client.keys.create({ name: "builder", scopes: ["cloud:machines:exec"] });
+  const given = await client.apps.givePermission(machine.id, key.id);
+  const sent = api.requests("PUT", `/permissions/${key.id}$`).at(-1);
+  assert.equal(sent.path, `/v1/machines/${machine.id}/permissions/${key.id}`);
+  assert.deepEqual(sent.json(), { permission: "apps" });
+  assert.deepEqual([given.object, given.holder.id, given.holder.kind, given.holder.name, given.permission], [
+    "machine_permission", key.id, "key", "builder", "apps",
+  ]);
+  // given again: as it is
+  assert.equal((await client.apps.givePermission(machine.id, key.id)).given_at, given.given_at);
+  const agent = await client.apps.givePermission(machine.id, "ags_01jb2xk3n4p5q6r7s8t9v0w1x2");
+  assert.deepEqual([agent.holder.kind, agent.holder.name], ["connected_agent", "Codex"]);
+  assert.deepEqual((await client.apps.listPermissions(machine.id)).map((p) => p.holder.id), [key.id, agent.holder.id]);
+  await client.apps.takePermission(machine.id, key.id);
+  assert.equal(api.seen.at(-1).method, "DELETE");
+  assert.deepEqual((await client.apps.listPermissions(machine.id)).map((p) => p.holder.id), [agent.holder.id]);
+  await assert.rejects(client.apps.takePermission(machine.id, key.id), NotFoundError);
+  await assert.rejects(client.apps.givePermission(machine.id, "key_nosuch"), NotFoundError);
+  await assert.rejects(client.apps.givePermission(machine.id, ""), TypeError);
+});
+
+test("an agent's change of a machine's apps is listed, and undone once while it can be", async (t) => {
+  const { api, client, machine, sleeps } = await rig(t);
+  assert.deepEqual(await client.apps.listChanges(machine.id), []);
+  await client.apps.turnOn(machine.id, "ollama");
+  const change = {
+    object: "app_change", id: "apc_01jb2xk3n4p5q6r7s8t9v0w1x2", machine: machine.id, app: "ollama", title: "Ollama", change: "added",
+    agent: { name: "Codex", logo: null }, summary: "Codex added Ollama", can_undo: true, undo_until: "2026-10-24T09:30:00Z",
+    undone_at: null, created_at: "2026-10-23T09:30:00Z",
+  };
+  api.appChanges.set(machine.id, [change]);
+  const listed = await client.apps.listChanges(machine.id);
+  assert.equal(api.seen.at(-1).path, `/v1/machines/${machine.id}/app-changes`);
+  assert.deepEqual(listed.map((c) => [c.summary, c.can_undo]), [["Codex added Ollama", true]]);
+  const undone = await client.apps.undoChange(machine.id, change.id);
+  assert.equal(api.seen.at(-1).path, `/v1/machines/${machine.id}/app-changes/${change.id}/undo`);
+  assert.deepEqual(api.seen.at(-1).json(), {});
+  assert.deepEqual([undone.can_undo, typeof undone.undone_at], [false, "string"]);
+  assert.equal((await client.apps.list(machine.id)).find((a) => a.name === "ollama").added, false);
+  await assert.rejects(client.apps.undoChange(machine.id, change.id), ConflictError);
+  await assert.rejects(client.apps.undoChange(machine.id, "apc_nosuch"), NotFoundError);
+  assert.deepEqual(sleeps, []);
 });

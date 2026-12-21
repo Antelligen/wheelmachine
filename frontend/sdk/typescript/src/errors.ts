@@ -4,7 +4,7 @@
  * (the signal's own reason, as fetch does). No error ever carries the API key.
  */
 
-import type { ConfirmAsk, LimitHit, Problem } from "./types.js";
+import type { ConfirmAsk, LimitHit, MachineRequest, Problem, WithResponse } from "./types.js";
 
 export interface ErrorFields {
   status?: number | null;
@@ -42,6 +42,16 @@ export class WheelmachineError extends Error {
   /** What the code a risky step needs must be for, where it needs one: to give `client.confirmCodes.send`. */
   get confirm(): ConfirmAsk | null {
     return this.body?.confirm ?? null;
+  }
+
+  /** SQL that writes, in a database: the id it is kept under for an hour. Where its answer did not come, give it to `databases.sql.outcome` to learn how it ended, and never run it again before you know. */
+  get writeId(): string | null {
+    return this.body?.write_id ?? null;
+  }
+
+  /** SQL that writes, cut in the middle: whether the transaction it was in committed all the same; null where the database could not tell. */
+  get committed(): boolean | null {
+    return this.body?.committed ?? null;
   }
 
   constructor(message: string, fields: ErrorFields = {}) {
@@ -117,6 +127,22 @@ export class InternalServerError extends WheelmachineError {
  */
 export class UnavailableError extends WheelmachineError {
   override name = "UnavailableError";
+}
+
+/**
+ * 202: an agent's call on Deploy its account's rules make wait for a person's OK - nothing is done yet. `request` is the
+ * request it waits as: a person approves or declines it signed in to the dashboard, and it runs out in a day;
+ * `client.requests.get` follows it. A key used as wm, wm-mcp and the libraries use one acts as its person, so this
+ * library's own calls never wait: only calls made through the hosted MCP server (api.wheelmachine.ai/mcp) do.
+ */
+export class WaitingForApproval extends WheelmachineError {
+  override name = "WaitingForApproval";
+  readonly request: WithResponse<MachineRequest>;
+
+  constructor(request: WithResponse<MachineRequest>) {
+    super(`Waiting for your approval: ${request.id}`, { status: 202, requestId: request.lastResponse.requestId });
+    this.request = request;
+  }
 }
 
 type ErrorClass = new (message: string, fields?: ErrorFields) => WheelmachineError;

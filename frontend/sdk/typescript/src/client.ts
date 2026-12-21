@@ -4,10 +4,16 @@ import { Core, defaultSleep, withResponse } from "./core.js";
 import { WheelmachineError } from "./errors.js";
 import { Apps } from "./resources/apps.js";
 import { Audit } from "./resources/audit.js";
+import { Billing } from "./resources/billing.js";
 import { Credit } from "./resources/credit.js";
+import { Databases } from "./resources/databases.js";
 import { Deployments } from "./resources/deployments.js";
 import { ConfirmCodes, Keys } from "./resources/keys.js";
 import { Machines } from "./resources/machines.js";
+import { Cd, Ci } from "./resources/cicd.js";
+import { CodeMode } from "./resources/codemode.js";
+import { Files, Jobs, Sandboxes } from "./resources/work.js";
+import { Notices } from "./resources/notices.js";
 import { Orgs } from "./resources/orgs.js";
 import { Ports } from "./resources/ports.js";
 import { Projects } from "./resources/projects.js";
@@ -17,9 +23,10 @@ import { Secrets } from "./resources/secrets.js";
 import { env, inBrowser } from "./runtime.js";
 import { type FileData, fileBody } from "./files.js";
 import { PageIterator } from "./pagination.js";
+import { given, keyFor } from "./resources/shared.js";
 import type {
-  Code, CodeConnection, CodeGrant, FolderEntry, FolderGrant, FolderList, FolderListing, FolderListParams, FolderTrash, GpuList, Me, Page, Region,
-  RequestOptions, Usage, UsageLimits, UsageParams, WithResponse,
+  Code, CodeConnection, CodeGrant, CodeRepoMade, CreateOptions, FolderEntry, FolderGrant, FolderList, FolderListing, FolderListParams, FolderTrash,
+  MakeRepositoryParams, Me, Page, Region, SizeList, RequestOptions, Usage, UsageLimits, UsageParams, WithResponse,
 } from "./types.js";
 
 export const DEFAULT_BASE_URL = "https://api.wheelmachine.ai";
@@ -82,6 +89,14 @@ export class Wheelmachine {
   readonly maxRetries: number;
   readonly machines: Machines;
   readonly ports: Ports;
+  readonly sandboxes: Sandboxes;
+  readonly jobs: Jobs;
+  readonly files: Files;
+  readonly ci: Ci;
+  readonly cd: Cd;
+  /** Code Mode: `run`, `get`, `stop`, `runs` and `search` (`client.code()` is the git connections). */
+  readonly codeMode: CodeMode;
+  readonly databases: Databases;
   readonly deployments: Deployments;
   readonly apps: Apps;
   readonly projects: Projects;
@@ -93,7 +108,9 @@ export class Wheelmachine {
   readonly orgs: Orgs;
   readonly requests: Requests;
   readonly audit: Audit;
+  readonly notices: Notices;
   readonly credit: Credit;
+  readonly billing: Billing;
   // the key lives only in here: a private field, out of JSON, console.log and util.inspect
   readonly #core: Core;
 
@@ -135,6 +152,13 @@ export class Wheelmachine {
     });
     this.machines = new Machines(this.#core);
     this.ports = new Ports(this.#core);
+    this.sandboxes = new Sandboxes(this.#core, this.machines);
+    this.jobs = new Jobs(this.#core);
+    this.files = new Files(this.#core);
+    this.ci = new Ci(this.#core);
+    this.cd = new Cd(this.#core);
+    this.codeMode = new CodeMode(this.#core);
+    this.databases = new Databases(this.#core);
     this.deployments = new Deployments(this.#core);
     this.apps = new Apps(this.#core);
     this.projects = new Projects(this.#core);
@@ -146,7 +170,9 @@ export class Wheelmachine {
     this.orgs = new Orgs(this.#core);
     this.requests = new Requests(this.#core);
     this.audit = new Audit(this.#core);
+    this.notices = new Notices(this.#core);
     this.credit = new Credit(this.#core);
+    this.billing = new Billing(this.#core);
     Object.defineProperty(this, "_sleep", { enumerable: false });
     Object.defineProperty(this, "_jitter", { enumerable: false });
   }
@@ -166,13 +192,19 @@ export class Wheelmachine {
     return data?.data ?? [];
   }
 
-  /** GPUs on offer now, where they are and what an hour costs. */
-  async gpus(options: RequestOptions = {}): Promise<WithResponse<GpuList>> {
-    const { data, info } = await this.#core.json<GpuList>({ method: "GET", path: "/v1/gpus", options });
-    return withResponse(data ?? ({} as GpuList), info);
+
+  /**
+   * The sizes a machine comes in and what an hour and a month of each come to, in the account's currency; those of
+   * Wheelflow's own CI machines (`ci`), made for CI and CD alone; what a
+   * deployment of each kind and size comes to by the hour; and whether deploying an image or a Dockerfile
+   * (`deploy_images`), and a deployment's TCP ports (`deploy_tcp`), are open yet: they are shown before they open.
+   */
+  async sizes(options: RequestOptions = {}): Promise<WithResponse<SizeList>> {
+    const { data, info } = await this.#core.json<SizeList>({ method: "GET", path: "/v1/sizes", options });
+    return withResponse(data ?? ({} as SizeList), info);
   }
 
-  /** The GitHub and GitLab the account connects, and the repositories its teams are given. */
+  /** The GitHub, GitLab and Bitbucket the account connects, and the repositories its teams are given. */
   /** The folders you see: your own (My files) first, then your teams'. `on` is false where folders are not set up yet. */
   async folders(options: RequestOptions = {}): Promise<WithResponse<FolderList>> {
     const { data, info } = await this.#core.json<FolderList>({ method: "GET", path: "/v1/folders", options });
@@ -270,7 +302,7 @@ export class Wheelmachine {
     return (data?.data ?? []).map((r) => r.repo);
   }
 
-  /** The repositories a team is given. */
+  /** The repositories a team is given: every repository of a connection first (`repo` is `"*"`), where it is given that. */
   async teamCode(project: string, options: RequestOptions = {}): Promise<CodeGrant[]> {
     const { data } = await this.#core.json<Page<CodeGrant>>({ method: "GET", path: `/v1/projects/${encodeURIComponent(project)}/code`, options });
     return data?.data ?? [];
@@ -282,7 +314,28 @@ export class Wheelmachine {
     return withResponse(data ?? ({} as CodeGrant), info);
   }
 
-  /** Take a repository from a team. */
+  /**
+   * Give a team every repository a connection reaches, now and later, as one grant, to `read` or to `write` (push) too: its full
+   * managers', owners' and admins'. Where the team is given a repository alone too, the grant that gives more holds.
+   */
+  async grantEveryRepository(project: string, connection: string, access: "read" | "write" = "read", options: RequestOptions = {}): Promise<WithResponse<CodeGrant>> {
+    return this.grantCode(project, connection, "*", access, options);
+  }
+
+  /**
+   * Makes a new repository on a connection's GitHub account or GitLab group - private unless `private` is false, with a README -
+   * and gives it to a team at once, to push to unless `access` is `read`: an organisation's owners and admins, or a person in
+   * their own account, and their agents a private one. Where the team could not be given it yet, `grant` is null and `note`
+   * says what to do. Like `create`, a retry never makes two.
+   */
+  async makeRepository(connection: string, params: MakeRepositoryParams, options: CreateOptions = {}): Promise<WithResponse<CodeRepoMade>> {
+    const { data, info } = await this.#core.json<CodeRepoMade>({
+      method: "POST", path: `/v1/code/connections/${encodeURIComponent(connection)}/repos`, json: given(params), idempotencyKey: await keyFor(options), options,
+    });
+    return withResponse(data ?? ({} as CodeRepoMade), info);
+  }
+
+  /** Take a repository from a team, or every repository it was given of a connection. */
   async revokeCode(project: string, grant: string, options: RequestOptions = {}): Promise<void> {
     await this.#core.send({ method: "DELETE", path: `/v1/projects/${encodeURIComponent(project)}/code/${encodeURIComponent(grant)}`, options });
   }
@@ -302,7 +355,10 @@ export class Wheelmachine {
     return withResponse(data ?? ({} as UsageLimits), info);
   }
 
-  /** Each machine's running time and cost in a month (`"2026-10"`, or a Date in it; this month when left out). */
+  /**
+   * Each machine's and each deployment's running time and cost in a month (`"2026-10"`, or a Date in it; this month
+   * when left out).
+   */
   async usage(params: UsageParams = {}, options: RequestOptions = {}): Promise<WithResponse<Usage>> {
     const query: Array<[string, string]> = [];
     if (params.month !== undefined) {

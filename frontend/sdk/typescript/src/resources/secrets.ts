@@ -85,7 +85,7 @@ export class Secrets {
     return data?.data ?? [];
   }
 
-  /** The account's secrets by name, each with the machines given it. */
+  /** The account's secrets by name, each with the machines and the deployments given it. */
   async list(options: RequestOptions = {}): Promise<Secret[]> {
     const { data } = await this.#core.json<Page<Secret>>({ method: "GET", path: "/v1/secrets", options });
     return data?.data ?? [];

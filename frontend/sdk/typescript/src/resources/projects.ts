@@ -74,7 +74,7 @@ export class Projects {
   /**
    * In an organisation, a team's rules: whether its machines are handed off freely, with a manager's OK or not at all;
    * whether its members fork them, every fork waiting for the OK of a full manager of the team, an owner or an admin, or
-   * not at all; whether GPUs and open internet are allowed in it; its budget for the month and what its machines came to
+   * not at all; whether open internet is allowed in it; its budget for the month and what its machines came to
    * so far. Those set, else the defaults. Setting them is its full managers', owners' and admins', signed in to the
    * dashboard.
    */

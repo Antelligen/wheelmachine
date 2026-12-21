@@ -188,17 +188,45 @@ test("a teammate asked for one of their machines", async (t) => {
   await assert.rejects(client.requests.ask({ kind: "fork", of: "nobody" }), NotFoundError);
 });
 
+test("a repository asked for a team", async (t) => {
+  const { api, client } = await inAcme(t);
+  const team = api.firstProject;
+  const q = await client.requests.askForRepository({ team, repo: "acme/api", access: "write", why: "fixing the export" });
+  assert.deepEqual([q.kind, q.way, q.state, q.machine, q.from_team, q.repo, q.access, q.connection, q.holder.name, q.waiting_on, q.lastResponse.status],
+    ["repo", "team", "waiting", null, team, "acme/api", "write", null, "Ada Lovelace", { who: "asker", name: "Ada Lovelace" }, 201]);
+  const sent = api.requests("POST", "/v1/requests$").at(-1);
+  assert.deepEqual(sent.json(), { kind: "repo", team, repo: "acme/api", access: "write", why: "fixing the export" });
+  assert.match(sent.headers["idempotency-key"], /^[0-9a-f-]{36}$/, "a request is a create: it carries an Idempotency-Key");
+  // the OK of the person who made the key, then a full manager's
+  api.approve(q.id);
+  const waits = await client.requests.get(q.id);
+  assert.deepEqual([waits.waiting_on, waits.repo, waits.access], [{ who: "manager", name: null }, "acme/api", "write"]);
+  // asked again while it waits: the same request; read is what is asked when nothing is said
+  const again = await client.requests.askForRepository({ team, repo: "acme/api" });
+  assert.deepEqual([again.id, again.lastResponse.status], [q.id, 200]);
+  assert.equal((await client.requests.askForRepository({ team, repo: "acme/docs" })).access, "read");
+  const before = api.seen.length;
+  await assert.rejects(client.requests.askForRepository({ team, repo: "acme/api", access: "admin" }), TypeError);
+  await assert.rejects(client.requests.askForRepository({ team: "", repo: "acme/api" }), TypeError);
+  await assert.rejects(client.requests.askForRepository({ team, repo: "" }), TypeError);
+  assert.equal(api.seen.length, before);
+  await assert.rejects(client.requests.askForRepository({ team: "prj_00000000000000000000000999", repo: "acme/api" }),
+    (e) => e instanceof NotFoundError && /no such team/.test(e.message));
+  api.org = null;
+  await assert.rejects(client.requests.askForRepository({ team, repo: "acme/api" }), ConflictError);
+});
+
 test("a team's rules, and the managers' levels", async (t) => {
   const { api, client } = await inAcme(t);
   const rules = await client.projects.rules(api.firstProject);
-  assert.deepEqual([rules.hand_offs, rules.forks, rules.gpus, rules.open_internet, rules.month_budget_usd, rules.models, rules.set_by],
-    ["ask", "ask", true, true, null, "any", null]);
+  assert.deepEqual([rules.hand_offs, rules.forks, rules.open_internet, rules.month_budget_usd, rules.models, rules.set_by],
+    ["ask", "ask", true, null, "any", null]);
   // (forks are asked for or off, never free; hand-offs may be free)
-  api.rules.set(api.firstProject, { hand_offs: "free", forks: "off", gpus: false, month_budget_usd: 50, spent_usd: 12.5, open_machines: 2,
+  api.rules.set(api.firstProject, { hand_offs: "free", forks: "off", month_budget_usd: 50, spent_usd: 12.5, open_machines: 2,
     set_by: { id: ADA.id, name: "Ada Lovelace" }, set_at: "2026-10-27T07:00:00Z" });
   const set = await client.projects.rules(api.firstProject);
-  assert.deepEqual([set.hand_offs, set.forks, set.gpus, set.month_budget_usd, set.spent_usd, set.open_machines, set.set_by.name],
-    ["free", "off", false, 50, 12.5, 2, "Ada Lovelace"]);
+  assert.deepEqual([set.hand_offs, set.forks, set.month_budget_usd, set.spent_usd, set.open_machines, set.set_by.name],
+    ["free", "off", 50, 12.5, 2, "Ada Lovelace"]);
   // to one of its members, what its machines came to is not said
   api.rules.set(api.firstProject, { spent_usd: null, open_machines: null });
   const member = await client.projects.rules(api.firstProject);

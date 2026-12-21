@@ -1,5 +1,5 @@
 // Secrets: the value goes in the body of the call that sets it and nowhere else - never in an answer, an object, an
-// error or another call - and machines are given them by name.
+// error or another call - and machines and deployments are given them by name.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -23,7 +23,7 @@ test("a value is set in the body alone and never comes back", async (t) => {
   const { api, client } = await setup(t);
   const s = await client.secrets.set("API_TOKEN", VALUE);
   assert.equal(s.name, "API_TOKEN");
-  assert.deepEqual(s.machines, []);
+  assert.deepEqual([s.machines, s.deployments], [[], []]);
   assert.equal(s.lastResponse.status, 201);
   const put = api.requests("PUT", "^/v1/secrets/API_TOKEN$").at(-1);
   assert.deepEqual(put.json(), { value: VALUE });
@@ -56,6 +56,14 @@ test("machines are given secrets by name", async (t) => {
   // deleted, and taken off the machines given it
   await client.secrets.delete("API_TOKEN");
   assert.deepEqual((await client.machines.get(fork.id)).secrets, ["DATABASE_URL"]);
+  assert.ok(!carriedElsewhere(api, VALUE));
+});
+
+test("the deployments given a secret are listed with it", async (t) => {
+  const { api, client } = await setup(t);
+  await client.secrets.set("API_TOKEN", VALUE);
+  const d = await client.deployments.create({ source: { url: "https://github.com/acme/shop" }, start: "npm start", port: 3000, secrets: ["API_TOKEN"] });
+  assert.deepEqual((await client.secrets.list()).map((s) => [s.name, s.machines, s.deployments]), [["API_TOKEN", [], [d.id]]]);
   assert.ok(!carriedElsewhere(api, VALUE));
 });
 

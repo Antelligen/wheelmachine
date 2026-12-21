@@ -18,13 +18,22 @@ export {
   RateLimitError,
   InternalServerError,
   UnavailableError,
+  WaitingForApproval,
 } from "./errors.js";
 export type { ErrorFields } from "./errors.js";
 export type { FileData } from "./files.js";
 export { PageIterator } from "./pagination.js";
 export { Machines, pictureBytes } from "./resources/machines.js";
 export { Ports } from "./resources/ports.js";
-export { Deployments } from "./resources/deployments.js";
+export { Files, Jobs, Sandboxes } from "./resources/work.js";
+export { Cd, CDEnvironments, CDPreviews, CDReleases, Ci, CIFixes, CIQueues, CIRepos, CIRunners, CIRuns, CIWorkflows } from "./resources/cicd.js";
+export { CodeMode } from "./resources/codemode.js";
+export { DeployActivityPages, Deployments } from "./resources/deployments.js";
+export {
+  Databases, DatabaseAgents, DatabaseAnalytics, DatabaseEmails, DatabaseForks, DatabaseKeys, DatabaseLinks, DatabaseLive, DatabaseMemories, DatabaseMigrations, DatabaseOrigins, DatabaseQueries, DatabaseRows,
+  DatabaseSql, DatabaseKits, DatabaseRules, DatabaseSchedules, DatabaseSnapshots, DatabaseStorage, DatabaseHistories, DatabaseFunctions, DatabaseFunctionSecrets,
+  DatabaseBucketLinks, DatabaseExports, DatabaseImports, DatabaseDashboards, DatabaseTables, DatabaseCatalog,
+} from "./resources/databases.js";
 export { Apps } from "./resources/apps.js";
 export { Projects } from "./resources/projects.js";
 export { ConfirmCodes, Keys } from "./resources/keys.js";
@@ -33,9 +42,13 @@ export { Agents, Models } from "./resources/models.js";
 export { Orgs } from "./resources/orgs.js";
 export { Requests } from "./resources/requests.js";
 export { Audit } from "./resources/audit.js";
+export { Notices } from "./resources/notices.js";
 export { Credit } from "./resources/credit.js";
+export { Billing } from "./resources/billing.js";
 export { VERSION } from "./version.js";
 export * from "./types.js";
+export * from "./types_work.js";
+export * from "./types_wheelbase.js";
 
 import { Wheelmachine } from "./client.js";
 export default Wheelmachine;

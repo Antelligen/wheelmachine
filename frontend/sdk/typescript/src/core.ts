@@ -38,6 +38,8 @@ export interface Call {
   idempotencyKey?: string;
   /** The code a risky step carries (`X-Confirm-Code`), where it needs one. */
   confirmCode?: string;
+  /** The credential this one call is made with, in place of the client's key: a runner ask's claim code (`ci.runners.claim`). */
+  key?: string;
   /** A POST that is safe to send again even when it may have reached the API: it moves something to a state, and
    * the same call again gives the same. */
   repeatable?: boolean;
@@ -280,7 +282,8 @@ export class Core {
         accept: call.accept ?? "application/json",
       };
       // a program signing in through the browser has no key yet (login.ts)
-      if (this.#apiKey !== "") headers.authorization = `Bearer ${this.#apiKey}`;
+      const key = call.key ?? this.#apiKey;
+      if (key !== "") headers.authorization = `Bearer ${key}`;
       if (call.idempotencyKey !== undefined) headers["idempotency-key"] = call.idempotencyKey;
       if (call.confirmCode !== undefined) headers["x-confirm-code"] = call.confirmCode;
       let body: Uint8Array | Blob | ReadableStream<Uint8Array> | undefined;
